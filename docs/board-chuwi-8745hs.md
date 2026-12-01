@@ -1,7 +1,7 @@
-# Board notes: Chuwi mini PC, Ryzen 7 8745HS (Radeon 780M, PCI 1002:1900 rev b3)
+# Board notes: Chuwi AuBox, Ryzen 7 8745HS (Radeon 780M, PCI 1002:1900 rev b3)
 
-macOS Tahoe 26.7.3, OpenCore. Field results from bringing up nullarc on this HDMI/DP mini PC
-(the reference `hardware/` config is a desktop 8500G; mini PCs differ in display wiring).
+macOS Tahoe 26.7.3, OpenCore. Field results from bringing up nullarc on this Chuwi AuBox HDMI/DP
+mini PC (the reference `hardware/` config is a desktop 8500G; mini PCs differ in display wiring).
 
 ## What works
 - **Native DisplayPort (full-size socket, direct from the APU):** the firmware GOP lights it at
