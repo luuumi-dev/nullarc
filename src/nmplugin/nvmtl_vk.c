@@ -20,6 +20,7 @@
 #include "nvmtl_vk.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_cmd_refusal.h"
+#include "nvmtl_wave_size.h"
 #include "nvmtl_sampler_state.h"
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
@@ -135,6 +136,8 @@ static int g_host_query_reset, g_occlusion_precise;
 static int g_atomic64_buffer, g_atomic64_shared;
 static int g_coop_matrix, g_float16, g_vulkan_memory_model, g_vulkan_memory_device_scope, g_storage16, g_uniform_storage16;
 static int g_bindless;
+/* compute wave size (subgroup size) pinning: NVMTL_COMPUTE_WAVE_SIZE=auto|32|64, see nvmtl_wave_size.h */
+static nvmtl_wave g_wave;
 static VkPhysicalDeviceMemoryProperties g_memp;
 static uint32_t g_qfam = UINT32_MAX;
 static uint32_t g_timestamp_bits;
@@ -984,6 +987,34 @@ static int nvmtl_vk_initialize(void)
         }
         nvlog("vk: descriptor indexing %s - bindless textures %s", g_bindless ? "present" : (off && *off == '1') ? "DISABLED by NVMTL_NO_BINDLESS" : "ABSENT",
               g_bindless ? "ON (set 2)" : "OFF");
+        /* Compute wave size (subgroup size) pinning, opt-in with NVMTL_COMPUTE_WAVE_SIZE=32|64. The default, auto,
+           enables no feature and sends nothing: pipelines are built exactly as before. Both features are core 1.3
+           (VK_EXT_subgroup_size_control), so only this VkPhysicalDeviceVulkan13Features struct is added. */
+        g_wave.want = nvmtl_wave_parse(getenv("NVMTL_COMPUTE_WAVE_SIZE"));
+        if (g_wave.want) {
+            VkPhysicalDeviceSubgroupSizeControlProperties wsp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES, NULL };
+            VkPhysicalDeviceProperties2 wp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &wsp };
+            VkPhysicalDeviceVulkan13Features q13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+            VkPhysicalDeviceFeatures2 wf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &q13 };
+            if (pvkGetPhysicalDeviceProperties2) pvkGetPhysicalDeviceProperties2(g_pdev, &wp);
+            if (gpf2) gpf2(g_pdev, &wf);
+            g_wave.min = wsp.minSubgroupSize; g_wave.max = wsp.maxSubgroupSize;
+            /* the compute stage must accept a required subgroup size at all */
+            const int usable = (wsp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) && q13.subgroupSizeControl == VK_TRUE &&
+                               wsp.minSubgroupSize <= g_wave.want && g_wave.want <= wsp.maxSubgroupSize && wsp.minSubgroupSize;
+            if (usable) {
+                static VkPhysicalDeviceVulkan13Features v13;   /* static: it stays on the device's feature chain */
+                v13 = (VkPhysicalDeviceVulkan13Features){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, v12.pNext };
+                v13.subgroupSizeControl = VK_TRUE;
+                if (q13.computeFullSubgroups == VK_TRUE) { v13.computeFullSubgroups = VK_TRUE; g_wave.full = 1; }
+                v12.pNext = &v13;
+                g_wave.control = 1;
+            }
+            nvlog("vk: compute wave size pin %s (NVMTL_COMPUTE_WAVE_SIZE=%u): subgroupSizeControl %s, computeFullSubgroups %s, "
+                  "subgroup size %u..%u, required size on the compute stage %s", g_wave.control ? "ON - every valid compute variant is required to be that size" : "OFF - the device cannot honour it, pipelines are built unpinned",
+                  g_wave.want, q13.subgroupSizeControl == VK_TRUE ? "present" : "ABSENT", q13.computeFullSubgroups == VK_TRUE ? "present" : "ABSENT",
+                  wsp.minSubgroupSize, wsp.maxSubgroupSize, (wsp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) ? "supported" : "NOT supported");
+        }
     }
     VkPhysicalDeviceFeatures supported; pvkGetPhysicalDeviceFeatures(g_pdev, &supported);
     if (!supported.shaderInt64) { nvlog("vk: 64-bit shader addresses unavailable"); return -1; }
@@ -4459,10 +4490,31 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
         uint32_t sd[4] = { l[0], l[1], l[2], (p->lin && (l[0] > wl[0] || l[1] > wl[1] || l[2] > wl[2])) ? 1u : 0u };
         VkSpecializationMapEntry me[4] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { 3, 12, 4 } };
         VkSpecializationInfo si = { 4, me, 16, sd };
-        VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
-            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
-            (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
-        VkResult r = pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &found);
+        /* Wave size pin (NVMTL_COMPUTE_WAVE_SIZE, nvmtl_wave_size.h): sent only where it is valid for this local
+           size. If the driver refuses a pinned pipeline the variant is built again unpinned, so a pin can never
+           turn into a skipped dispatch. */
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, 0 };
+        uint32_t wsize = 0; int wfull = 0;
+        if (nvmtl_wave_pin(&g_wave, l, sd[3], &wsize, &wfull)) rss.requiredSubgroupSize = wsize;
+        VkResult r = VK_ERROR_UNKNOWN;
+        for (int pinned = wsize ? 1 : 0; ; pinned = 0) {
+            VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, pinned ? &rss : NULL,
+                  pinned && wfull ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+                  VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
+                (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
+            found = VK_NULL_HANDLE;
+            r = pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &found);
+            if (r == VK_SUCCESS) break;
+            if (found) pvkDestroyPipeline(g_dev, found, NULL);
+            found = VK_NULL_HANDLE;
+            if (!pinned) break;
+            static _Atomic unsigned wave_fb;
+            const unsigned long long k = atomic_fetch_add(&wave_fb, 1) + 1;
+            if (!(k & (k - 1))) nvlog("vk: compute variant %ux%ux%u: the driver refused a required subgroup size of %u%s (result %d) - built UNPINNED instead, %llu refusal(s) so far",
+                l[0], l[1], l[2], wsize, wfull ? " with full subgroups" : "", r, k);
+        }
         if (r != VK_SUCCESS) {
             if (found) pvkDestroyPipeline(g_dev, found, NULL);
             nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
