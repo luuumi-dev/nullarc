@@ -38,7 +38,7 @@ VCN_DECODE_SRCS = src/vcn/phx_vcn_vram_device.cpp src/vcn/phx_video_decoder.cpp 
         src/vcn/phx_hevc_decoder.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_parser.cpp \
         src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_ring_transport.cpp
 
-.PHONY: all test clean kext fixtures
+.PHONY: all test clean kext fixtures test-vcn vcn-tools
 
 all: test
 
@@ -109,6 +109,29 @@ $(TEST_BIN_DIR)/test_phx_hevc_pipeline: tests/test_phx_hevc_pipeline.cpp src/vcn
 
 $(TEST_BIN_DIR)/test_phx_vcn_vram_device: tests/test_phx_vcn_vram_device.cpp src/vcn/phx_vcn_vram_device.cpp src/vcn/phx_vcn_vram_device.h $(VCN_DECODE_SRCS) src/vcn/phx_bitstream.h src/vcn/phx_video_decoder.h src/vcn/phx_h264_decoder.h src/vcn/phx_h264_vcn.h src/vcn/phx_h264_parser.h src/vcn/phx_hevc_decoder.h src/vcn/phx_hevc_vcn.h src/vcn/phx_hevc_parser.h src/vcn/phx_vcn_session.h src/vcn/phx_vcn_ring_transport.h src/phxbringup/PhxVcnQueue.h src/amd/phx_vcn40.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vram_device.cpp $(VCN_DECODE_SRCS) -o $@
+
+# The two Mac tools (IOKit, CoreFoundation): vcnboot brings the VCN up, vcndecode decodes through it.
+build/vcnboot: tools/phxctl/vcnboot.cpp src/amd/phx_vcn40.h src/amd/rdna3_vcn_firmware.cpp src/amd/rdna3_vcn_firmware.h src/amd/rdna3_ucode_psp.h | build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) tools/phxctl/vcnboot.cpp src/amd/rdna3_vcn_firmware.cpp -framework IOKit -framework CoreFoundation -o $@
+
+build/vcndecode: tools/phxctl/vcndecode.cpp $(VCN_DECODE_SRCS) src/vcn/phx_vcn_vram_device.h src/vcn/phx_video_decoder.h src/vcn/phx_h264_decoder.h src/vcn/phx_h264_vcn.h src/vcn/phx_h264_parser.h src/vcn/phx_hevc_decoder.h src/vcn/phx_hevc_vcn.h src/vcn/phx_hevc_parser.h src/vcn/phx_vcn_session.h src/vcn/phx_vcn_ring_transport.h src/vcn/phx_bitstream.h src/phxbringup/PhxVcnQueue.h src/amd/phx_vcn40.h src/amd/phx_vcn_msg.h | build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) tools/phxctl/vcndecode.cpp $(VCN_DECODE_SRCS) -framework IOKit -framework CoreFoundation -o $@
+
+build:
+	mkdir -p $@
+
+.PHONY: test-vcn
+test-vcn: $(VCN_TESTS)
+	python3 -B tests/test_phx_vcn40_tool.py
+	python3 -B tests/test_phx_vcndecode_tool.py
+	python3 -B tests/test_phx_vcn_smu_power.py
+	@for t in $(VCN_TESTS); do \
+		echo "Running $$t..."; \
+		$$t || exit 1; \
+	done
+
+.PHONY: vcn-tools
+vcn-tools: build/vcnboot build/vcndecode
 
 $(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_winsys.cpp tests/test_r3n_abi.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
