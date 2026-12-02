@@ -17,7 +17,10 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(VCN_TESTS)
 
 VCN_TESTS = $(TEST_BIN_DIR)/test_rdna3_vcn_firmware \
-        $(TEST_BIN_DIR)/test_phx_vcn40
+        $(TEST_BIN_DIR)/test_phx_vcn40 \
+        $(TEST_BIN_DIR)/test_phx_vcn_msg \
+        $(TEST_BIN_DIR)/test_phx_vcn_queue \
+        $(TEST_BIN_DIR)/test_phx_vcn_session
 
 # VCN 4.0.2 decode: every test runs under ASan/UBSan and stops at the first report.
 VCN_SAN = -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -60,6 +63,15 @@ $(TEST_BIN_DIR)/test_rdna3_vcn_firmware: src/amd/rdna3_vcn_firmware.cpp src/amd/
 
 $(TEST_BIN_DIR)/test_phx_vcn40: tests/test_phx_vcn40.cpp tests/phx_vcn40_expected.h src/amd/phx_vcn40.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_vcn_msg: tests/test_phx_vcn_msg.cpp tests/phx_vcn_msg_mesa.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_vcn_queue: tests/test_phx_vcn_queue.cpp src/phxbringup/PhxVcnQueue.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_vcn_session: tests/test_phx_vcn_session.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_session.cpp src/vcn/phx_vcn_session.cpp -o $@
 
 $(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_winsys.cpp tests/test_r3n_abi.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
