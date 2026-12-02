@@ -1,0 +1,72 @@
+From: AgnoyZ <73950618+AgnoyZ@users.noreply.github.com>
+Subject: [PATCH] radv/darwin: clear the BO table entry before freeing the
+ kernel handle
+
+SPDX-License-Identifier: MIT
+
+acd_bo_free() sent the kernel BO_FREE ioctl before it cleared core->bos[handle]
+under bo_lock. PhxBringup reuses the lowest free slot immediately (doBoCreate
+scans h = 1..4095 under the per-client lock), so a concurrent acd_bo_alloc()
+on another thread (Metal: -dealloc on the releasing thread against
+newBufferWithLength on the caller's thread; nothing in nvmtl serializes the
+two) could receive the same handle back inside that window and find the stale,
+still-non-NULL entry:
+
+    radv-darwin: kext returned BO handle 308 twice
+    radv/amdgpu: Failed to allocate a buffer: ... domains : 4
+    NVMTL: vk: private buffer of 16 bytes REFUSED VRAM (RM refused it) -> -2
+
+Observed 2026-12-01 on a Radeon 780M (qlmanage PID 5301 at 821 buffers live,
+Preview PID 59320 at 152) during MPSNeuralNetwork W32 runs. The kext is not at
+fault: its per-client table is scanned and written only under the client lock.
+The refusal is the shim's own -EIO mapped by RADV to VK_ERROR_OUT_OF_DEVICE_MEMORY,
+and the dup branch dropped only the userspace struct, so the kernel BO the kext
+had just created stayed in the client's table (one page per occurrence).
+
+Two changes to src/amd/common/darwin/ac_darwin_drm.c, nothing else:
+
+1. acd_bo_free(): clear bos[handle] under bo_lock (with the N48N_MAX_BOS bound)
+   BEFORE acd_kext_bo_free(). Once the entry is NULL a concurrent allocation that
+   receives the handle installs its own entry and succeeds.
+2. acd_bo_alloc(): on a duplicate handle, release the kernel BO the kext just
+   created before returning -EIO, as acd_create_bo_from_user_mem() already does,
+   so a dup from any other cause can never leak.
+
+Reproducer: tests/test_radv_darwin_bo_handle_dup.c (make test-radv-bo-handle-dup
+and -tsan) runs a fake kext with PhxBringup's exact lowest-free-slot scan and a
+park hook inside BO_FREE; the unpatched order fails deterministically, the
+patched order passes 8 threads x 2000 iterations x 20 runs under ASan+UBSan and
+TSan with 0 dups, 0 -EIO, 0 leaks and 0 races.
+
+---
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -972,6 +972,9 @@ acd_bo_alloc(acd_device_handle dev, struct amdgpu_bo_alloc_request *req, amdgpu_
+    pthread_mutex_unlock(&dev->core->bo_lock);
+    if (dup) {
+       fprintf(stderr, "radv-darwin: kext returned BO handle %u twice\n", c.handle);
++      /* The live entry belongs to the earlier BO; release the kernel object the kext just
++         made for this one, as acd_create_bo_from_user_mem() does, so a dup never leaks. */
++      (void)acd_kext_bo_free(dev->core->kext, c.handle);
+       free(b);
+       return -EIO;
+    }
+@@ -1012,11 +1015,15 @@ acd_bo_free(acd_device_handle dev, amdgpu_bo_handle bo)
+       r = acd_kext_bo_unmap(dev->core->kext, bo->handle, bo->cpu);
+       bo->cpu = NULL;
+    }
+-   int r2 = acd_kext_bo_free(dev->core->kext, bo->handle);
++   /* Clear the table entry BEFORE the kext frees the handle. The kext reuses the lowest
++      free slot at once, so a concurrent acd_bo_alloc() on another thread can receive this
++      handle back between the ioctl and the clear; it would then find this stale entry and
++      refuse a valid handle ("kext returned BO handle %u twice"), leaking the new kernel BO. */
+    pthread_mutex_lock(&dev->core->bo_lock);
+-   if (dev->core->bos[bo->handle] == bo)
++   if (bo->handle < N48N_MAX_BOS && dev->core->bos[bo->handle] == bo)
+       dev->core->bos[bo->handle] = NULL;
+    pthread_mutex_unlock(&dev->core->bo_lock);
++   int r2 = acd_kext_bo_free(dev->core->kext, bo->handle);
+    free(bo);
+    return r2 ? r2 : r;
+ }
