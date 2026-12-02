@@ -42,6 +42,10 @@ MIT, Copyright The Mesa 3D Graphics Library contributors (https://docs.mesa3d.or
 https://gitlab.freedesktop.org/mesa/mesa). A few Mesa source files carry other permissive licenses, as listed on
 that page.
 
+`src/amd/phx_vcn_msg.h` transcribes the VCN 4.0.x decode messages of Mesa's `src/amd/common/ac_vcn_dec.h` and
+`ac_vcn.h`, and `tests/phx_vcn_msg_mesa.h` is a verbatim excerpt of them used only by the tests (MIT, Copyright 2022
+Advanced Micro Devices, Inc.).
+
 ## Cobalt64 (Navi48-MacOS) — RADV Darwin backend, `src/phxbringup/PhxNativeABI.h` layouts
 
 MIT License, Copyright (c) 2026 Navi48-MacOS contributors. The user-client ABI layouts and the RADV Darwin winsys
