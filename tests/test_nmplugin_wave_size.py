@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Unit-test the compute wave size (subgroup size) pinning logic and verify its wiring in nvmtl_vk.c.
+"""Unit-test the compute wave size (subgroup size) pinning logic and verify its wiring in the plugin.
 
-nvmtl_wave_size.h decides, for one threadgroup size, whether a required subgroup size may be sent to the driver and
-whether the full-subgroups stage flag must accompany it. The rules are the Vulkan validity requirements for
-VkPipelineShaderStageRequiredSubgroupSizeCreateInfo on a compute stage; a request that breaks one is never sent, so
-the pipeline is built exactly as before.
+nvmtl_wave_size.h holds three pure-C decisions:
+  - nvmtl_wave_pin: for one threadgroup size, whether a required subgroup size may be sent to the driver and
+    whether the full-subgroups stage flag must accompany it. The rules are the Vulkan validity requirements for
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo on a compute stage; a request that breaks one is never sent,
+    so the pipeline is built exactly as before.
+  - nvmtl_radv_perftest_with_cswave32: the RADV_PERFTEST value that holds the exact token cswave32.
+  - nvmtl_nn_allow_process: who may load the neural-network libraries, and the interlock that refuses them on AMD
+    unless compute is pinned to wave32.
 
-The header needs no Vulkan and no device: the test compiles it with sanitizers and exercises every rule, including the
-degradations (feature absent, size out of range, threadgroup not a whole number of subgroups). It then checks that
-nvmtl_vk.c calls the same function where it creates threadgroup-size variants and enables the device feature only
-when the knob asks for a pin.
+The header needs no Vulkan and no device: the tests compile it with sanitizers and exercise every rule, including
+the degradations (feature absent, size out of range, threadgroup not a whole number of subgroups). They then check
+that nvmtl_vk.c and NVMTLDevice.m call the same functions where they are used.
 """
 from pathlib import Path
 import re
@@ -20,6 +23,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / "src/nmplugin/nvmtl_wave_size.h"
 VK_SRC = ROOT / "src/nmplugin/nvmtl_vk.c"
+DEVICE_SRC = ROOT / "src/nmplugin/NVMTLDevice.m"
 
 
 def compile_and_run(source: str) -> None:
@@ -27,7 +31,7 @@ def compile_and_run(source: str) -> None:
         c = Path(d) / "t.c"
         c.write_text(source)
         bin_ = Path(d) / "t"
-        subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+        subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                         "-fno-omit-frame-pointer", "-g", "-I", str(HEADER.parent), "-o", str(bin_), str(c)], check=True)
         subprocess.run([str(bin_)], check=True)
 
@@ -137,6 +141,147 @@ int main(void) {
             self.assertNotRegex(code, r"(?<![A-Za-z_])" + re.escape(forbidden),
                                 f"the decision header must stay pure C (found {forbidden!r} in code)")
 
+    def test_radv_perftest_cswave32_rules_under_sanitizers(self):
+        compile_and_run(r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "nvmtl_wave_size.h"
+
+static void expect(const char *existing, const char *want, const char *label) {
+    char out[64];
+    memset(out, 0x7f, sizeof out);
+    const int rc = nvmtl_radv_perftest_with_cswave32(existing, out, sizeof out);
+    assert(rc == 1 && !strcmp(out, want)); (void)label;
+    printf("  %-28s -> %s\n", label, out);
+}
+static void reject(const char *existing, size_t sz, const char *label) {
+    char out[64];
+    memset(out, 0x7f, sizeof out);
+    const int rc = nvmtl_radv_perftest_with_cswave32(existing, out, sz);
+    assert(rc == 0);                                 /* too small: refused, never truncated */
+    for (size_t i = 0; i < sizeof out; i++) assert(out[i] == (char)0x7f);   /* and the buffer is left untouched */
+    (void)label;
+}
+
+int main(void) {
+    /* NULL, empty, a single token, already present in the middle, trailing commas */
+    expect(NULL, "cswave32", "NULL");
+    expect("", "cswave32", "empty");
+    expect("gpl", "gpl,cswave32", "gpl");
+    expect("cswave32", "cswave32", "cswave32 (unchanged)");
+    expect("gpl,cswave32,sam", "gpl,cswave32,sam", "gpl,cswave32,sam (unchanged)");
+    expect("gpl,", "gpl,cswave32", "gpl, (trailing comma trimmed)");
+    expect("gpl,, ", "gpl,cswave32", "gpl,, (all trailing commas trimmed)");
+    expect(",", "cswave32", ", (only commas)");
+    expect("mycswave32", "mycswave32,cswave32", "mycswave32 (substring: appended)");
+    expect("cswave32_extra", "cswave32_extra,cswave32", "cswave32_extra (substring: appended)");
+    expect("mycswave32,x", "mycswave32,x,cswave32", "mycswave32,x (substring: appended)");
+    expect("sam,gpl", "sam,gpl,cswave32", "sam,gpl");
+    /* the token never becomes a substring of a neighbour: whole tokens only */
+    expect("gpl,cswave32", "gpl,cswave32", "gpl,cswave32 (unchanged, no second one)");
+    /* ---- small-buffer overflow rejection: nothing is ever truncated ---- */
+    reject("gpl", 10, "gpl into 10 bytes (needs 13)");
+    reject("gpl,cswave32,sam", 16, "unchanged value into 16 bytes (needs 17)");
+    reject(NULL, 8, "cswave32 alone into 8 bytes (needs 9)");
+    reject("gpl,", 12, "gpl, into 12 bytes (needs 13)");
+    /* exactly enough room works */
+    { char out[13]; assert(nvmtl_radv_perftest_with_cswave32("gpl", out, 13) == 1 && !strcmp(out, "gpl,cswave32")); }
+    { char out[10]; assert(nvmtl_radv_perftest_with_cswave32(NULL, out, 10) == 1 && !strcmp(out, "cswave32")); }
+    puts("RADV_PERFTEST cswave32: OK");
+    return 0;
+}
+""")
+
+    def test_nn_allow_process_interlock_under_sanitizers(self):
+        compile_and_run(r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "nvmtl_wave_size.h"
+
+/* every AMD combination that must be REFUSED: the pin is missing, so the interlock wins over any knob */
+static void amd_refuses(const char *allow, const char *probe, const char *wave, const char *prog) {
+    int r = -1;
+    assert(nvmtl_nn_allow_process(allow, probe, wave, prog, 1, &r) == 0);
+    assert(r == 1);                                  /* and the caller is told why */
+    assert(nvmtl_nn_allow_process(allow, probe, wave, prog, 1, NULL) == 0);   /* a NULL flag pointer is fine */
+}
+/* every AMD combination that is ALLOWED: the pin is present and the process asked for it */
+static void amd_allows(const char *allow, const char *probe, const char *wave, const char *prog) {
+    int r = 1;
+    assert(nvmtl_nn_allow_process(allow, probe, wave, prog, 1, &r) == 1);
+    assert(r == 0);
+}
+/* a request that is refused for a reason other than the pin leaves the flag at 0 */
+static void refused(const char *allow, const char *probe, const char *wave, const char *prog, int is_amd) {
+    int r = -1;
+    assert(nvmtl_nn_allow_process(allow, probe, wave, prog, is_amd, &r) == 0);
+    assert(r == 0);
+}
+/* non-AMD keeps the old behaviour: the knobs work without any pin */
+static void other_allows(const char *allow, const char *probe, const char *wave, const char *prog) {
+    int r = 1;
+    assert(nvmtl_nn_allow_process(allow, probe, wave, prog, 0, &r) == 1);
+    assert(r == 0);
+}
+
+int main(void) {
+    /* ---- AMD: HARD interlock, no pin -> refused whatever the knob says, and the flag is set ---- */
+    amd_refuses("1", NULL, NULL, "Preview");
+    amd_refuses("1", NULL, "auto", "Preview");
+    amd_refuses("1", NULL, "64", "Preview");
+    amd_refuses("Preview", NULL, NULL, "Preview");
+    amd_refuses("Preview,qlmanage,QuickLookUIService", NULL, "auto", "qlmanage");
+    amd_refuses(NULL, "1", NULL, "nnprobe");
+    /* ---- AMD: with the pin, exact token matches ---- */
+    amd_allows("1", NULL, "32", "WindowServer");
+    amd_allows("Preview,qlmanage,QuickLookUIService", NULL, "32", "Preview");
+    amd_allows("Preview,qlmanage,QuickLookUIService", NULL, "32", "QuickLookUIService");
+    amd_allows("Preview, qlmanage ,\tQuickLookUIService", NULL, "32", "qlmanage");   /* spaces/tabs around tokens */
+    amd_allows(" Preview , qlmanage ", NULL, "32", "Preview");                         /* ... and at the ends */
+    amd_allows(NULL, "1", "32", "nnprobe");                                          /* the probe knob, for nnprobe only */
+    /* ... and never a substring: the refusal here is "not requested", so the flag stays 0 */
+    refused("Preview,qlmanage", NULL, "32", "magpie", 1);
+    refused("Preview,qlmanage", NULL, "32", "PreviewHelper", 1);
+    refused("Preview,qlmanage", NULL, "32", "Preview2", 1);
+    refused("Preview,qlmanage", NULL, "32", "WindowServer", 1);
+    refused("Preview,qlmanage", NULL, "32", "", 1);
+    refused(NULL, "1", "32", "nnprobex", 1);            /* the probe knob is for the exact name nnprobe */
+    refused(NULL, "1", "32", "mynprobe", 1);
+    refused(NULL, "0", "32", "nnprobe", 1);             /* NVMTL_NN_PROBE must start with '1' */
+    refused("true", NULL, "32", "Preview", 1);          /* NVMTL_ALLOW_NN is "1" or a NAME LIST: "true"/"yes" name no process */
+    refused("yes", NULL, "32", "Preview", 1);
+    refused("01", NULL, "32", "Preview", 1);           /* not "1" exactly */
+    refused(NULL, NULL, NULL, "Preview", 1);            /* nothing asked for at all */
+
+    /* ---- non-AMD: existing behaviour, no pin needed ---- */
+    other_allows("1", NULL, NULL, "Preview");
+    other_allows("1", NULL, "auto", "Preview");
+    other_allows("1", NULL, "64", "Preview");          /* wave64 is fine off AMD */
+    other_allows("Preview,qlmanage", NULL, NULL, "Preview");
+    other_allows(NULL, "1", NULL, "nnprobe");
+    refused("Preview,qlmanage", NULL, NULL, "magpie", 0);
+    refused(NULL, "1", NULL, "nnprobex", 0);
+    refused(NULL, NULL, NULL, "Preview", 0);
+
+    /* ---- edge cases ---- */
+    refused("", NULL, "32", "", 1);                      /* an empty list matches nothing, not even an empty name */
+    refused("", NULL, "32", "Preview", 1);
+    other_allows("1", NULL, "32", "");                  /* ALLOW_NN=1 needs no name */
+    { int r = -1; assert(nvmtl_nn_allow_process("1", NULL, "32", NULL, 1, &r) == 1); assert(r == 0); }   /* NULL progname */
+    assert(nvmtl_nn_allow_process("1", NULL, "64", NULL, 1, NULL) == 0);   /* NULL progname and NULL flag: still refused */
+    { char big[300]; memset(big, 'a', sizeof big); big[sizeof big - 1] = 0;   /* a list too long for the stack copy: ignored, never matched */
+      int r = -1; assert(nvmtl_nn_allow_process(big, NULL, "32", "Preview", 1, &r) == 0); assert(r == 0); }
+    { char big[300]; memset(big, 'a', sizeof big); memcpy(big, "Preview", 7); big[sizeof big - 1] = 0;
+      int r = -1; assert(nvmtl_nn_allow_process(big, NULL, "32", "Preview", 1, &r) == 0); assert(r == 0); }
+
+    puts("NN allow process interlock: OK");
+    return 0;
+}
+""")
+
+
     def test_variant_creation_pins_and_falls_back(self):
         src = VK_SRC.read_text()
         self.assertIn('#include "nvmtl_wave_size.h"', src)
@@ -171,6 +316,52 @@ int main(void) {
         self.assertIn("NVMTL_COMPUTE_WAVE_SIZE=auto|32|64", src)
         header = HEADER.read_text()
         self.assertIn("NVMTL_COMPUTE_WAVE_SIZE", header)
+
+    def test_radv_perftest_is_set_before_the_radv_dlopen(self):
+        """Belt-and-suspenders: RADV reads RADV_PERFTEST once at initialization, so it must be in the environment
+        before the driver is dlopen'ed, and only for the RADV ICD under the W32 pin."""
+        src = VK_SRC.read_text()
+        self.assertIn('#include "nvmtl_wave_size.h"', src)
+        self.assertEqual(src.count("nvmtl_radv_perftest_with_cswave32("), 1)
+        i_set = src.index('setenv("RADV_PERFTEST", pt, 1)')
+        i_dlopen = src.index("g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL)")
+        self.assertLess(i_set, i_dlopen, "RADV_PERFTEST must be set before the RADV dlopen")
+        # guarded by the pin and by AMD: neither Intel/NVK nor an unpinned process touches RADV_PERFTEST
+        self.assertIn('nvmtl_wave_parse(getenv("NVMTL_COMPUTE_WAVE_SIZE")) == 32 && nvmtl_vk_vendor() == 0x1002', src)
+        self.assertIn('if (strstr(base, "radeon"))', src)
+        self.assertIn("set before RADV dlopen (compute wave32 belt-and-suspenders)", src)
+        # never overwrites a value it could not extend: a refusal is logged, nothing is truncated
+        self.assertIn("too long to add cswave32", src)
+
+    def test_nn_library_gate_uses_the_interlock_with_real_amd_detection(self):
+        """The NN library gate must go through nvmtl_nn_allow_process, with is_amd from the plugin's real vendor
+        detection (nvmtl_vk_vendor() == 0x1002, the same test the rest of the file uses for AMD)."""
+        dev = DEVICE_SRC.read_text()
+        self.assertIn('#include "nvmtl_wave_size.h"', dev)
+        self.assertIn("nvmtl_nn_allow_process(getenv(\"NVMTL_ALLOW_NN\"), getenv(\"NVMTL_NN_PROBE\"), getenv(\"NVMTL_COMPUTE_WAVE_SIZE\")", dev)
+        self.assertIn("getprogname(), nvmtl_vk_vendor() == 0x1002, &refused_no_w32)", dev)
+        # the three outcomes are each logged, once per process
+        self.assertIn("ignored on AMD without NVMTL_COMPUTE_WAVE_SIZE=32 (Wave64 hangs RDNA3)", dev)
+        self.assertIn("neural-network libraries allowed in %s (wave32 interlock active)", dev)
+        self.assertIn("neural-network kernels hang this GPU, the framework runs them on the CPU", dev)
+        # the old ad-hoc parse is gone: exactly one call site, and no bare e[0] == '1' shortcut
+        self.assertEqual(dev.count("nvmtl_nn_allow_process("), 1)
+        self.assertNotIn('allow = e && e[0] == \'1\'', dev)
+
+    def test_conf_file_value_with_commas_survives_the_knob_reader(self):
+        """NVMTL_ALLOW_NN=Preview,qlmanage,QuickLookUIService is set from nvrm610.conf. The conf reader trims only
+        newline/CR/space/tab from the value and tracks what it set in NVMTL_CONF_SET ';' delimited, so a value with
+        commas (no ';') round-trips exactly."""
+        objs = (ROOT / "src/nmplugin/NVMTLObjects.m").read_text()
+        m = re.search(r"static void nvmtl_conf_knobs\(void\).*?\n\}\n", objs, re.S)
+        self.assertIsNotNone(m, "the conf reader must exist")
+        body = m.group(0)
+        # the value is the rest of the line after '=' and only whitespace is trimmed from its end: a comma survives
+        self.assertIn("char *key = p, *val = eq + 1;", body)
+        self.assertIn("(end[-1] == '\\n' || end[-1] == '\\r' || end[-1] == ' ' || end[-1] == '\\t')", body)
+        # tracking is ';' delimited, so a comma-separated value is one token and is forgotten whole
+        self.assertIn('"%s%s=%s", recn ? ";" : ""', body)
+        self.assertIn('strtok_r(dup, ";", &save)', body)
 
 
 if __name__ == "__main__":

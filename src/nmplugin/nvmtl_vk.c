@@ -723,6 +723,22 @@ static int nvmtl_vk_initialize(void)
             }
         }
     }
+    /* Belt-and-suspenders for the W32 pin (NVMTL_COMPUTE_WAVE_SIZE=32) on AMD RADV: the Vulkan requiredSubgroupSize
+       is valid only for a threadgroup that is a whole number of subgroups, so e.g. 48 x 1 x 1 is built unpinned and ACO
+       picks wave64 for it. RADV_PERFTEST=cswave32 makes ACO compile every compute shader for wave32 instead. RADV reads
+       the variable once at initialization, so it goes into the environment BEFORE the driver is dlopen'ed. */
+    if (nvmtl_wave_parse(getenv("NVMTL_COMPUTE_WAVE_SIZE")) == 32 && nvmtl_vk_vendor() == 0x1002) {
+        const char *icd = NVMTL_ICD_LIB;
+        const char *base = strrchr(icd, '/');
+        base = base ? base + 1 : icd;
+        if (strstr(base, "radeon")) {
+            char pt[256];
+            if (nvmtl_radv_perftest_with_cswave32(getenv("RADV_PERFTEST"), pt, sizeof pt)) {
+                setenv("RADV_PERFTEST", pt, 1);
+                nvlog("vk: RADV_PERFTEST=%s set before RADV dlopen (compute wave32 belt-and-suspenders)", pt);
+            } else nvlog("vk: RADV_PERFTEST is too long to add cswave32 (%zu chars) - compute runs without the belt-and-suspenders", strlen(getenv("RADV_PERFTEST") ?: ""));
+        }
+    }
     g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
     if (g_lib) {
         pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
