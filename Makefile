@@ -20,10 +20,23 @@ VCN_TESTS = $(TEST_BIN_DIR)/test_rdna3_vcn_firmware \
         $(TEST_BIN_DIR)/test_phx_vcn40 \
         $(TEST_BIN_DIR)/test_phx_vcn_msg \
         $(TEST_BIN_DIR)/test_phx_vcn_queue \
-        $(TEST_BIN_DIR)/test_phx_vcn_session
+        $(TEST_BIN_DIR)/test_phx_vcn_session \
+        $(TEST_BIN_DIR)/test_phx_bitstream \
+        $(TEST_BIN_DIR)/test_phx_h264_parser \
+        $(TEST_BIN_DIR)/test_phx_h264_vcn \
+        $(TEST_BIN_DIR)/test_phx_h264_pipeline \
+        $(TEST_BIN_DIR)/test_phx_hevc_parser \
+        $(TEST_BIN_DIR)/test_phx_hevc_vcn \
+        $(TEST_BIN_DIR)/test_phx_hevc_pipeline \
+        $(TEST_BIN_DIR)/test_phx_vcn_vram_device
 
 # VCN 4.0.2 decode: every test runs under ASan/UBSan and stops at the first report.
 VCN_SAN = -fsanitize=address,undefined -fno-sanitize-recover=all
+
+VCN_DECODE_SRCS = src/vcn/phx_vcn_vram_device.cpp src/vcn/phx_video_decoder.cpp \
+        src/vcn/phx_h264_decoder.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_parser.cpp \
+        src/vcn/phx_hevc_decoder.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_parser.cpp \
+        src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_ring_transport.cpp
 
 .PHONY: all test clean kext fixtures
 
@@ -72,6 +85,30 @@ $(TEST_BIN_DIR)/test_phx_vcn_queue: tests/test_phx_vcn_queue.cpp src/phxbringup/
 
 $(TEST_BIN_DIR)/test_phx_vcn_session: tests/test_phx_vcn_session.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_session.cpp src/vcn/phx_vcn_session.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_bitstream: tests/test_phx_bitstream.cpp src/vcn/phx_bitstream.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_h264_parser: tests/test_phx_h264_parser.cpp tests/phx_h264_sample_trace.h src/vcn/phx_h264_parser.cpp src/vcn/phx_h264_parser.h src/vcn/phx_bitstream.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) -Itests tests/test_phx_h264_parser.cpp src/vcn/phx_h264_parser.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_h264_vcn: tests/test_phx_h264_vcn.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_vcn.h src/vcn/phx_h264_parser.h src/vcn/phx_vcn_session.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_h264_vcn.cpp src/vcn/phx_h264_vcn.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_h264_pipeline: tests/test_phx_h264_pipeline.cpp src/vcn/phx_h264_decoder.cpp src/vcn/phx_h264_decoder.h src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_vcn.h src/vcn/phx_h264_parser.cpp src/vcn/phx_h264_parser.h src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/vcn/phx_vcn_ring_transport.cpp src/vcn/phx_vcn_ring_transport.h src/phxbringup/PhxVcnQueue.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_h264_pipeline.cpp src/vcn/phx_h264_decoder.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_ring_transport.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_hevc_parser: tests/test_phx_hevc_parser.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h src/vcn/phx_bitstream.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_hevc_parser.cpp src/vcn/phx_hevc_parser.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_hevc_vcn: tests/test_phx_hevc_vcn.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_vcn.h src/vcn/phx_hevc_parser.h src/vcn/phx_h264_vcn.h src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_hevc_vcn.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_vcn_session.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_hevc_pipeline: tests/test_phx_hevc_pipeline.cpp src/vcn/phx_hevc_decoder.cpp src/vcn/phx_hevc_decoder.h src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_vcn.h src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_vcn.h src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/vcn/phx_vcn_ring_transport.cpp src/vcn/phx_vcn_ring_transport.h src/phxbringup/PhxVcnQueue.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_hevc_pipeline.cpp src/vcn/phx_hevc_decoder.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_ring_transport.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_vcn_vram_device: tests/test_phx_vcn_vram_device.cpp src/vcn/phx_vcn_vram_device.cpp src/vcn/phx_vcn_vram_device.h $(VCN_DECODE_SRCS) src/vcn/phx_bitstream.h src/vcn/phx_video_decoder.h src/vcn/phx_h264_decoder.h src/vcn/phx_h264_vcn.h src/vcn/phx_h264_parser.h src/vcn/phx_hevc_decoder.h src/vcn/phx_hevc_vcn.h src/vcn/phx_hevc_parser.h src/vcn/phx_vcn_session.h src/vcn/phx_vcn_ring_transport.h src/phxbringup/PhxVcnQueue.h src/amd/phx_vcn40.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vram_device.cpp $(VCN_DECODE_SRCS) -o $@
 
 $(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_winsys.cpp tests/test_r3n_abi.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
