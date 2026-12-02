@@ -13,7 +13,14 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_wait_seq \
         $(TEST_BIN_DIR)/test_phx_gpu_queue \
         $(TEST_BIN_DIR)/test_phx_pending_fences \
-        $(TEST_BIN_DIR)/test_hdmi_modeset_validation
+        $(TEST_BIN_DIR)/test_hdmi_modeset_validation \
+        $(VCN_TESTS)
+
+VCN_TESTS = $(TEST_BIN_DIR)/test_rdna3_vcn_firmware \
+        $(TEST_BIN_DIR)/test_phx_vcn40
+
+# VCN 4.0.2 decode: every test runs under ASan/UBSan and stops at the first report.
+VCN_SAN = -fsanitize=address,undefined -fno-sanitize-recover=all
 
 .PHONY: all test clean kext fixtures
 
@@ -45,6 +52,14 @@ $(TEST_BIN_DIR)/test_rdna3_ip_dcn: src/amd/rdna3_ip_blocks.cpp src/amd/rdna3_dcn
 
 $(TEST_BIN_DIR)/test_rdna3_ucode: src/amd/rdna3_ucode_extract.cpp tests/test_rdna3_ucode.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
+
+# VCN unit tests: the stack bottom-up (firmware metadata, boot plan, message, queue, session, bitstream,
+# H.264 and HEVC parsers, decoders, pipelines, VRAM device).
+$(TEST_BIN_DIR)/test_rdna3_vcn_firmware: src/amd/rdna3_vcn_firmware.cpp src/amd/rdna3_vcn_firmware.h src/amd/rdna3_chip_profile.h tests/test_rdna3_vcn_firmware.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) src/amd/rdna3_vcn_firmware.cpp tests/test_rdna3_vcn_firmware.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_vcn40: tests/test_phx_vcn40.cpp tests/phx_vcn40_expected.h src/amd/phx_vcn40.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) $< -o $@
 
 $(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_winsys.cpp tests/test_r3n_abi.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
