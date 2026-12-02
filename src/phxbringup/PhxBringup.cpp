@@ -2137,6 +2137,8 @@ IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *a) {
     case PHX_PPSMC_SetSoftMaxFclkByFreq:
     case PHX_PPSMC_SetHardMinSocclkByFreq:
     case PHX_PPSMC_SetSoftMaxSocclkByFreq:
+    case PHX_PPSMC_PowerUpVcn:
+    case PHX_PPSMC_PowerDownVcn:
         break;
     default:
         return kIOReturnNotPermitted;

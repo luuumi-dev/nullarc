@@ -132,6 +132,9 @@ enum {
 #define PHX_PPSMC_AllowGfxOff          0x19u
 #define PHX_PPSMC_DisallowGfxOff       0x1Au
 #define PHX_PPSMC_EnableGfxImu         0x16u  /* smu_v13_0_4_ppsmc.h: power up GFX via the IMU (APU GFX bring-up) */
+/* VCN power (smu_v13_0_4_ppsmc.h; argument = VCN instance << 16, as Linux's smu_hw_init sends it) */
+#define PHX_PPSMC_PowerDownVcn         0x06u  /* power gate VCN */
+#define PHX_PPSMC_PowerUpVcn           0x07u  /* "Power up VCN; VCN is power gated by default" */
 /* clocks (smu_v13_0_4_ppsmc.h; frequencies in MHz, as Linux's set_soft_freq_limited_range sends them) */
 #define PHX_PPSMC_SetHardMinSocclkByFreq 0x13u
 #define PHX_PPSMC_GetGfxclkFrequency   0x17u
