@@ -91,3 +91,8 @@ test-panel-timing: | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all tests/test_upstream34_panel_timing.cpp -o $(TEST_BIN_DIR)/test_panel_timing
 	$(TEST_BIN_DIR)/test_panel_timing
 	python3 tests/test_upstream34_panel_callbacks.py
+
+# macOS only (plutil): the offline test of the phx-power-tune LaunchDaemon.
+.PHONY: test-phx-power-tune
+test-phx-power-tune:
+	python3 tests/test_phx_power_tune.py
