@@ -192,8 +192,21 @@ private:
         uint32_t pages, used;
         bool busy;
         uint32_t hw;                      // the hardware VMID pointed at these tables, 0 = none
+        uint16_t vpg[kPtChunks * kPtChunkPages];   // carve-out tables: table i is pool page vpg[i] - 1, 0 = none yet
     };
     static constexpr uint32_t kMaxCtx = 96;
+    // Page tables in the UMA carve-out instead of system memory, as amdgpu keeps them (amdgpu_vm_pt_create: VRAM
+    // domain): a 64 MiB pool right after the TMR, written through BAR0, PDEs and the root carrying VALID only. Under a
+    // hypervisor (780M passed through to a macOS VM on Proxmox) the walker reported MAPPING_ERROR | WALKER_ERROR for
+    // VMID 8 although every level of the system-memory tables was valid, while system-memory data pages map fine; with
+    // the tables in the carve-out the same submissions complete. Default: on under a hypervisor (CPUID.1:ECX[31]),
+    // off on bare metal; boot-arg phxptvram=1 / phxptvram=0 forces it. Published as "phx-ptvram".
+    static constexpr uint64_t kPtvBase = 0xC000000ull;      // PHX TMR is 128..192 MiB
+    static constexpr uint32_t kPtvPages = 16384;             // 64 MiB of 4 KiB tables
+    bool ptVram{false};
+    uint32_t ptvBits[kPtvPages / 32]{};
+    int ptvAlloc();
+    void choosePtPlacement();
     VmCtx vm[kMaxCtx]{};
     struct HwVmid {
         uint32_t ctx;                     // handle of the context it points at, 0 = free
@@ -517,6 +530,7 @@ void PhxBringup::readFbLayout() {
     setProperty("phx-fb-mc-base", fbMcBase, 64);
     setProperty("phx-fb-size", fbSize, 64);
     setProperty("phx-fb-phys", fbPhys, 64);
+    choosePtPlacement();
     // About This Mac / System Information name the GPU from the PCI device's "model" and size its memory from
     // "VRAM,totalMB"; without them the 780M read "Display, 15 MB" (the boot framebuffer)
     static const char kModel780[] = "AMD Radeon 780M";
@@ -537,6 +551,21 @@ void PhxBringup::readFbLayout() {
     }
     if (fbSize)
         pci->setProperty("VRAM,totalMB", fbSize >> 20, 32);
+}
+
+void PhxBringup::choosePtPlacement() {
+    uint32_t a = 1, b = 0, c = 0, d = 0;
+    __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    int want = (c >> 31) & 1;   // hypervisor present
+    int arg = 0;
+    if (PE_parse_boot_argn("phxptvram", &arg, sizeof(arg)))
+        want = arg ? 1 : 0;
+    const uint64_t end = kPtvBase + static_cast<uint64_t>(kPtvPages) * 4096;
+    ptVram = want && fbAper && fbPhys && fbSize >= end && fbAperLen >= end;
+    setProperty("phx-ptvram", ptVram ? 1u : 0u, 32);
+    if (want && !ptVram)
+        IOLog("PhxBringup: carve-out page tables need %llu MiB of FB and BAR (FB %llu, BAR %llu); using system memory\n",
+              end >> 20, fbSize >> 20, static_cast<unsigned long long>(fbAperLen) >> 20);
 }
 
 void PhxBringup::clearRing() {
@@ -645,14 +674,47 @@ static inline void flushLine(const volatile void *p) {
 }
 
 uint64_t *PhxBringup::ptTable(const VmCtx &c, uint64_t phys) const {
+    if (ptVram) {
+        const uint64_t off = phys - fbPhys;
+        return phys >= fbPhys && off - kPtvBase < static_cast<uint64_t>(kPtvPages) * 4096
+                   ? reinterpret_cast<uint64_t *>(fbAper->getVirtualAddress() + off)
+                   : nullptr;
+    }
     for (uint32_t i = 0; i < kPtChunks && c.chunk[i]; i++)
         if (phys - c.chunkPhys[i] < kPtChunkBytes)
             return reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(c.chunk[i]->getBytesNoCopy()) + (phys - c.chunkPhys[i]));
     return nullptr;
 }
 
-// The physical address of table i, allocating (zeroed, flushed) the chunk it lives in; 0 when that fails.
+int PhxBringup::ptvAlloc() {
+    for (uint32_t w = 0; w < kPtvPages / 32; w++) {
+        if (ptvBits[w] == 0xFFFFFFFFu)
+            continue;
+        const uint32_t b = static_cast<uint32_t>(__builtin_ctz(~ptvBits[w]));
+        ptvBits[w] |= 1u << b;
+        return static_cast<int>(w * 32 + b);
+    }
+    return -1;
+}
+
+// The physical address of table i, allocating (zeroed, flushed) the chunk it lives in; 0 when that fails. With
+// carve-out tables, a zeroed pool page that stays with the context like a chunk does.
 uint64_t PhxBringup::ptTablePhys(VmCtx &c, uint32_t i) {
+    if (ptVram) {
+        if (i >= kPtChunks * kPtChunkPages)
+            return 0;
+        if (!c.vpg[i]) {
+            const int pg = ptvAlloc();
+            if (pg < 0)
+                return 0;
+            volatile uint64_t *t = reinterpret_cast<volatile uint64_t *>(fbAper->getVirtualAddress() + kPtvBase +
+                                                                         static_cast<uint64_t>(pg) * 4096);
+            for (int j = 0; j < 512; j++)
+                t[j] = 0;
+            c.vpg[i] = static_cast<uint16_t>(pg + 1);
+        }
+        return fbPhys + kPtvBase + static_cast<uint64_t>(c.vpg[i] - 1u) * 4096;
+    }
     const uint32_t k = i / kPtChunkPages;
     if (k >= kPtChunks)
         return 0;
@@ -685,7 +747,7 @@ uint64_t *PhxBringup::vmPte(VmCtx &c, uint64_t va, bool alloc) {
             if (!child)
                 return nullptr;
             c.used++;
-            *e = child | 7;
+            *e = child | (ptVram ? 1 : 7);   // carve-out tables: VALID only, as amdgpu's PDE for a VRAM table
             flushLine(e);
         }
         tbl = *e & kPtAddrMask;
@@ -696,6 +758,8 @@ uint64_t *PhxBringup::vmPte(VmCtx &c, uint64_t va, bool alloc) {
 
 bool PhxBringup::vmFlushTlb(uint32_t vmid) {
     __asm__ __volatile__("mfence" ::: "memory");
+    if (ptVram)
+        hdpFlush();   // table writes through BAR0 reach the carve-out before the walker re-reads them
     wreg(kRegInvEng17Req, 0x00F80000u | (1u << vmid) | 1u);
     for (int i = 0; i < 1000; i++) {
         const uint32_t ack = rreg(kRegInvEng17Ack);
@@ -718,7 +782,7 @@ uint32_t PhxBringup::vmidAlloc() {
         VmCtx &c = vm[i];
         if (c.busy)
             continue;
-        if (!c.chunk[0]) {
+        if (!c.phys) {
             c.phys = ptTablePhys(c, 0);
             if (!c.phys)
                 break;
@@ -772,7 +836,7 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
     h.lastUse = now;
     const uint32_t vmid = kFirstUserVmid + static_cast<uint32_t>(pick);
     c.hw = vmid;
-    wreg(kRegCtx0BaseLo + 2 * vmid, static_cast<uint32_t>(c.phys | 3));
+    wreg(kRegCtx0BaseLo + 2 * vmid, static_cast<uint32_t>(c.phys | (ptVram ? 1 : 3)));
     wreg(kRegCtx0BaseLo + 2 * vmid + 1, static_cast<uint32_t>(c.phys >> 32));
     wreg(kRegCtx0Cntl + vmid, 0x01fffe07);
     wreg(kRegCtx0StartLo + 2 * vmid, 0);
@@ -796,6 +860,13 @@ bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
         return true;
     }
     VmCtx &c = vm[handle - 1];
+    // Carve-out tables (no chunks, so the loop below is empty): zero the used ones through BAR0.
+    for (uint32_t i = 0; ptVram && i < c.used && i < kPtChunks * kPtChunkPages && c.vpg[i]; i++) {
+        volatile uint64_t *t = reinterpret_cast<volatile uint64_t *>(fbAper->getVirtualAddress() + kPtvBase +
+                                                                     static_cast<uint64_t>(c.vpg[i] - 1u) * 4096);
+        for (int j = 0; j < 512; j++)
+            t[j] = 0;
+    }
     for (uint32_t k = 0; k < kPtChunks && c.chunk[k] && k * kPtChunkPages < c.used; k++) {
         const uint32_t n = c.used - k * kPtChunkPages < kPtChunkPages ? c.used - k * kPtChunkPages : kPtChunkPages;
         uint8_t *p = static_cast<uint8_t *>(c.chunk[k]->getBytesNoCopy());
