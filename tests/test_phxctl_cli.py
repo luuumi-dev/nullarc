@@ -30,6 +30,27 @@ static inline kern_return_t IOServiceOpen(io_service_t svc, unsigned task, unsig
     (void)svc; (void)task; (void)type; *c = 1; return getenv("OPEN_FAIL") ? 0x123 : 0;
 }
 static inline int IOObjectRelease(unsigned obj) { (void)obj; return 0; }
+typedef const void *CFTypeRef, *CFStringRef, *CFNumberRef, *CFAllocatorRef;
+typedef unsigned long CFTypeID;
+#define kCFAllocatorDefault NULL
+#define kCFNumberSInt64Type 4
+#define CFSTR(s) ((CFStringRef)(s))
+static inline CFTypeID CFNumberGetTypeID(void) { return 22; }
+static inline CFTypeID CFGetTypeID(CFTypeRef v) { (void)v; return 22; }
+static inline void CFRelease(CFTypeRef v) { (void)v; }
+static inline int CFNumberGetValue(CFNumberRef n, int type, void *out) {
+    (void)type; *(uint64_t *)out = strtoull((const char *)n, NULL, 0); return 1;
+}
+/* PhxBringup's published carve-out: FAKE_FB_PHYS / _MC / _SIZE, else the reference machine's; NO_LAYOUT: none */
+static inline CFTypeRef IORegistryEntryCreateCFProperty(io_service_t s, CFStringRef key, CFAllocatorRef a, unsigned o) {
+    (void)s; (void)a; (void)o;
+    if (getenv("NO_LAYOUT")) return NULL;
+    const char *k = (const char *)key, *v = NULL;
+    if (!strcmp(k, "phx-fb-phys")) v = getenv("FAKE_FB_PHYS") ? getenv("FAKE_FB_PHYS") : "0x6A0000000";
+    if (!strcmp(k, "phx-fb-mc-base")) v = getenv("FAKE_FB_MC") ? getenv("FAKE_FB_MC") : "0x8000000000";
+    if (!strcmp(k, "phx-fb-size")) v = getenv("FAKE_FB_SIZE") ? getenv("FAKE_FB_SIZE") : "0x180000000";
+    return v;
+}
 static inline int IOServiceClose(unsigned obj) { (void)obj; return 0; }
 static unsigned fake_seq;
 static inline int event(unsigned sel, const uint64_t *in, unsigned ni, size_t bytes) {
@@ -104,6 +125,8 @@ class TransportCLI(unittest.TestCase):
         headers = cls.base / 'IOKit'
         headers.mkdir()
         (headers / 'IOKitLib.h').write_text(IOKIT)
+        (cls.base / 'CoreFoundation').mkdir()
+        (cls.base / 'CoreFoundation' / 'CoreFoundation.h').write_text('#include <IOKit/IOKitLib.h>\n')
         compiler = shutil.which('clang') or shutil.which('cc')
         if not compiler:
             raise RuntimeError('C compiler required for CLI regression tests')
@@ -242,6 +265,30 @@ class TransportCLI(unittest.TestCase):
                 result, calls = self.run_cli('mesboot', args, **env)
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn(112, [call[0] for call in calls])
+
+    def test_mesboot_gart_uses_published_carveout(self):
+        phys, mc, size = 0x17E0000000, 0x8000000000, 0x80000000
+        result, calls = self.run_cli('mesboot', ['gart'], FAKE_FB_PHYS=hex(phys), FAKE_FB_MC=hex(mc),
+                                     FAKE_FB_SIZE=hex(size))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        writes = {call[2]: call[3] for call in calls if call[0] == 108}
+        pdb = phys + 0x2400000
+        self.assertEqual(writes[0x1260 + 0x16f3], (pdb & 0xffffffff) | 1)
+        self.assertEqual(writes[0x1260 + 0x16f4], pdb >> 32)
+        self.assertEqual(writes[0x1260 + 0x167d], mc >> 18)
+        self.assertEqual(writes[0x1260 + 0x167e], (mc + size - 1) >> 18)
+        self.assertEqual(writes[0x1260 + 0x15a8], (phys + 0xF9F000) >> 12)
+        first_pte = next(call for call in calls if call[0] == 109)
+        self.assertEqual(first_pte[2:4], [0x2400000, (phys | 0x71) & 0xffffffff])
+
+    def test_mesboot_refuses_without_carveout_layout(self):
+        for env in ({'NO_LAYOUT': '1'}, {'FAKE_FB_PHYS': '0'}, {'FAKE_FB_PHYS': '0x17E0001000'},
+                    {'FAKE_FB_SIZE': '0x1000000'}):
+            with self.subTest(env=env):
+                result, calls = self.run_cli('mesboot', ['gart'], **env)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('carve-out layout', result.stderr)
+                self.assertFalse({108, 109} & {call[0] for call in calls})
 
     def test_connection_failures(self):
         for name, args in (('phxctl', ['gc']), ('mesboot', ['claim'])):

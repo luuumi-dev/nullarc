@@ -187,8 +187,11 @@ void flushLine(void *) { flushed++; }
 constexpr uint32_t kPtChunks=1, kPtChunkPages=1, kFirstUserVmid=8;
 struct Buffer { uint8_t bytes[4096]; void *getBytesNoCopy() { return bytes; } };
 struct PhxBringup {
-    struct VmCtx { Buffer *chunk[1]; uint32_t used=1, hw=8; bool busy=true; } vm[1];
+    struct VmCtx { Buffer *chunk[1]; uint32_t used=1, hw=8; bool busy=true; uint16_t vpg[1]{}; } vm[1];
     struct Hw { uint32_t ctx=1; } hwv[1];
+    bool ptVram=false;
+    static constexpr uint64_t kPtvBase=0;
+    struct Aper { uintptr_t base=0; uintptr_t getVirtualAddress() const { return base; } } aper, *fbAper=&aper;
     Lock mutex; Lock *gpuLock=&mutex;
     uint64_t retired=0;
     bool stopped=false;
@@ -217,6 +220,15 @@ int main() {
     assert(!owner.vm[0].busy && !owner.vm[0].hw && !owner.hwv[0].ctx);
     assert(!buffer.bytes[0] && !buffer.bytes[4095] && owner.tlb==1 && flushed==64);
     assert(owner.vmidFree(1, 7) && owner.tlb==1);
+
+    // carve-out tables: zeroed through the BAR, no chunk, no clflush, the pool page stays with the context
+    Buffer table; std::memset(table.bytes, 0xcd, sizeof(table.bytes));
+    PhxBringup carve; carve.ptVram=true; carve.retired=7; carve.vm[0].chunk[0]=nullptr; carve.vm[0].vpg[0]=1;
+    carve.aper.base=reinterpret_cast<uintptr_t>(table.bytes);
+    const unsigned before=flushed;
+    assert(carve.vmidFree(1, 7));
+    assert(!carve.vm[0].busy && !carve.vm[0].hw && carve.tlb==1 && flushed==before && carve.vm[0].vpg[0]==1);
+    for (uint8_t b : table.bytes) assert(!b);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

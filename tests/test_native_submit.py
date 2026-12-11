@@ -44,7 +44,7 @@ struct PhxBringup {
     GpuQueue gq[2]{};
     Lock mutex; Lock *gpuLock=&mutex;
     uint64_t hwTick=0,gSeq=0,fbMcBase=0x8000000000ull;
-    bool fault=false,flushOk=false;
+    bool fault=false,flushOk=false,ptVram=false;
     Memory ring,doorbell; Memory *fbAper=&ring,*doorbellMap=&doorbell;
     unsigned packetWrites=0,registerWrites=0;
     PhxBringup(){gq[0].ready=true;gq[0].ringDw=1024;}
