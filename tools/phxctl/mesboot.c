@@ -1,5 +1,6 @@
 // mesboot: Phoenix (GC 11.0.1) GART + MES bring-up experiments, driven through PhxBringup debug selectors.
 // build: clang -O2 -o mesboot mesboot.c -framework IOKit -framework CoreFoundation ; run as root (phxdebug=1)
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,11 +83,13 @@ static uint32_t vr(uint64_t off)
 }
 
 
-#define VRAM_MC 0x8000000000ull          // MC address of VRAM offset 0
+// Carve-out layout, read from PhxBringup at start (fb_layout); the values here are the reference machine's.
+static uint64_t gVramMc = 0x8000000000ull, gFbPa = 0x6A0000000ull, gFbSize = 6ull << 30;
+#define VRAM_MC gVramMc                  // MC address of VRAM offset 0 (phx-fb-mc-base)
 #define GART_VA 0x7FFF00000000ull            // VA = GART_VA + vram offset (first 128 MiB)
 #define GART_PT 0x2400000ull             // flat PTE table (VRAM offset)
 #define GART_N 32768
-#define FB_PA 0x6A0000000ull             // GCMC_VM_FB_OFFSET << 24
+#define FB_PA gFbPa                      // GCMC_VM_FB_OFFSET << 24 (phx-fb-phys)
 
 #define SEG0(o) (0x1260u + (o))
 #define SEG1(o) (0xA000u + (o))
@@ -102,12 +105,39 @@ static uint32_t vr(uint64_t off)
 #define TESTBUF  0x2520000ull
 
 static int env_on(const char *n) { const char *v = getenv(n); return v && *v && *v != '0'; }
+
+static int fb_prop(io_service_t svc, CFStringRef key, uint64_t *out)
+{
+   CFTypeRef v = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+   int ok = v && CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out);
+   if (v) CFRelease(v);
+   return ok;
+}
+// The carve-out of this machine as PhxBringup published it. GART PTEs and the PDB base are system physical addresses
+// that bypass the IOMMU, so the reference machine's constants would point the GPU at unrelated memory elsewhere.
+static int fb_layout(void)
+{
+   io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
+   uint64_t phys = 0, mc = 0, size = 0;
+   int ok = svc && fb_prop(svc, CFSTR("phx-fb-phys"), &phys) && fb_prop(svc, CFSTR("phx-fb-mc-base"), &mc) &&
+            fb_prop(svc, CFSTR("phx-fb-size"), &size);
+   if (svc) IOObjectRelease(svc);
+   if (!ok || !phys || !mc || (phys & 0xffffff) || (mc & 0xffffff) || size < (uint64_t)GART_N * 4096) {
+      fprintf(stderr, "mesboot: no usable carve-out layout from PhxBringup (phys 0x%llx mc 0x%llx size 0x%llx)\n",
+              (unsigned long long)phys, (unsigned long long)mc, (unsigned long long)size);
+      return -1;
+   }
+   gFbPa = phys; gVramMc = mc; gFbSize = size;
+   return 0;
+}
 static int use_mc;
 #define VA(off) ((use_mc ? VRAM_MC : GART_VA) + (off))
 #define MC(off) (VRAM_MC + (off))
 
 static void gart(void)
 {
+   printf("gart: carve-out phys 0x%llx mc 0x%llx size %llu MiB\n", (unsigned long long)FB_PA, (unsigned long long)VRAM_MC,
+          (unsigned long long)(gFbSize >> 20));
    for (uint64_t i = 0; i < GART_N; i++) {
       uint64_t pte = (FB_PA + i * 4096) | ((getenv("PTE_SYS") && *getenv("PTE_SYS")) ? 0x77 : 0x71);      // VALID | EXEC | READ | WRITE, local FB
       vw(GART_PT + i * 8, (uint32_t)pte);
@@ -118,8 +148,8 @@ static void gart(void)
    wr(SEG0(0x16f3), (uint32_t)((FB_PA + GART_PT) | 1)); wr(SEG0(0x16f4), (uint32_t)((FB_PA + GART_PT) >> 32));   // PDB base = physical (FB_PA + vram offset), as the Linux trace
    // system aperture / AGP / defaults exactly as the Linux trace (gfxhub_v3_0_init_system_aperture_regs)
    wr(SEG0(0x167c), 0); wr(SEG0(0x167b), 0x00ffffff); wr(SEG0(0x167a), 0);      // AGP_BASE/BOT/TOP (AGP off)
-   wr(SEG0(0x167d), 0x00200000); wr(SEG0(0x167e), 0x00205fff);                  // SYSTEM_APERTURE LOW/HIGH = VRAM MC range
-   wr(SEG0(0x15a8), 0x006a0f9f); wr(SEG0(0x15a9), 0);                           // SYSTEM_APERTURE_DEFAULT_ADDR LSB/MSB
+   wr(SEG0(0x167d), (uint32_t)(VRAM_MC >> 18)); wr(SEG0(0x167e), (uint32_t)((VRAM_MC + gFbSize - 1) >> 18));   // SYSTEM_APERTURE LOW/HIGH = VRAM MC range
+   wr(SEG0(0x15a8), (uint32_t)((FB_PA + 0xF9F000ull) >> 12)); wr(SEG0(0x15a9), 0);   // SYSTEM_APERTURE_DEFAULT_ADDR LSB/MSB (the reference's scratch page, VRAM offset 0xF9F000)
    wr(SEG0(0x15cb), 0x0000a23c); wr(SEG0(0x15cc), 0);                           // L2 protection fault default addr
    wr(SEG0(0x15c5), 0x00060000);                                                // L2_PROTECTION_FAULT_CNTL2
    wr(SEG0(0x15c4), env_on("FAULT_DEFAULT") ? 0x3ffffffc : 0x00000002);   // debug: no default-page redirect so faults are recorded                                                // L2_PROTECTION_FAULT_CNTL (fault handling on; was missing -> silent drops)
@@ -758,6 +788,7 @@ static void sdma_sys_test(void)
 int main(int argc, char **argv)
 {
    if (open_kext()) return 1;
+   if (fb_layout()) return 1;
    if (argc < 2) { fprintf(stderr, "mesboot gart|mes|kiq|all\n"); return 2; }
    int all = !strcmp(argv[1], "all");
    if (getenv("MESBOOT_MC") && *getenv("MESBOOT_MC") == '1') use_mc = 1;

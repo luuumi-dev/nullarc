@@ -141,8 +141,9 @@ unsigned delays=0;
 void IODelay(unsigned) { delays++; }
 template<class... T> void IOLog(const char *,T...) {}
 struct PhxBringup {
-    bool vmFaulted=false;
-    unsigned reads=0, successAfter=0;
+    bool vmFaulted=false, ptVram=false;
+    unsigned reads=0, successAfter=0, hdp=0;
+    void hdpFlush() { hdp++; }
     uint32_t reply=1u<<8, request=0;
     void wreg(uint32_t reg, uint32_t value) { assert(reg==1); request=value; }
     uint32_t rreg(uint32_t reg) { assert(reg==2); return reads++ >= successAfter ? reply : 0; }
@@ -161,6 +162,88 @@ int main() {
     assert(!owner.vmFlushTlb(8) && owner.vmFaulted && delays==1000);
     owner.vmFaulted=false; owner.successAfter=0; owner.reply=~0u; delays=0;
     assert(!owner.vmFlushTlb(8) && owner.vmFaulted && delays==1000);
+    assert(!owner.hdp);
+    owner.vmFaulted=false; owner.reply=1u<<8; owner.reads=0; owner.ptVram=true;
+    assert(owner.vmFlushTlb(8) && owner.hdp==1);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            (path / 'test.cpp').write_text(code)
+            subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
+            subprocess.run([str(path / 'test')], check=True)
+
+    def test_carveout_page_tables(self):
+        source = (ROOT / 'src/phxbringup/PhxBringup.cpp').read_text()
+        code = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+using std::size_t;
+void bzero(void *p, size_t n) { std::memset(p, 0, n); }
+void flushLine(const volatile void *) {}
+constexpr uint64_t kPtAddrMask=0x0000fffffffff000ull;
+constexpr int kernel_task=0, kIODirectionInOut=0, kIOMemoryPhysicallyContiguous=0;
+struct IOBufferMemoryDescriptor {
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int, int, uint32_t, uint64_t) { return nullptr; }
+    void *getBytesNoCopy() { return nullptr; }
+    uint64_t getPhysicalAddress() { return 0; }
+};
+constexpr uint32_t kPool=32;
+alignas(4096) static uint8_t pool[kPool * 4096];
+struct PhxBringup {
+    static constexpr uint32_t kPtChunkBytes = 64u << 10, kPtChunkPages = kPtChunkBytes / 4096, kPtChunks = 64;
+    struct VmCtx {
+        IOBufferMemoryDescriptor *chunk[kPtChunks]{};
+        uint64_t chunkPhys[kPtChunks]{};
+        uint64_t phys=0;
+        uint32_t pages=kPtChunks * kPtChunkPages, used=0;
+        uint16_t vpg[kPtChunks * kPtChunkPages]{};
+    };
+    static constexpr uint64_t kPtvBase = 0xC000000ull;
+    static constexpr uint32_t kPtvPages = kPool;
+    bool ptVram=true;
+    uint32_t ptvBits[kPtvPages / 32]{};
+    struct Aper { uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(pool) - kPtvBase; } } aper, *fbAper=&aper;
+    uint64_t fbPhys=0x17E0000000ull;
+    int ptvAlloc();
+    uint64_t *ptTable(const VmCtx &c, uint64_t phys) const;
+    uint64_t ptTablePhys(VmCtx &c, uint32_t i);
+    uint64_t *vmPte(VmCtx &c, uint64_t va, bool alloc);
+};
+'''
+        code += method(source, 'int PhxBringup::ptvAlloc(')
+        code += method(source, 'uint64_t *PhxBringup::ptTable(')
+        code += method(source, 'uint64_t PhxBringup::ptTablePhys(')
+        code += method(source, 'uint64_t *PhxBringup::vmPte(')
+        code += r'''
+int main() {
+    std::memset(pool, 0xee, sizeof(pool));   // fresh tables must come back zeroed
+    PhxBringup o; PhxBringup::VmCtx c;
+    const uint64_t lo = o.fbPhys + o.kPtvBase, hi = lo + uint64_t(o.kPtvPages) * 4096;
+    c.phys = o.ptTablePhys(c, 0); c.used = 1;
+    assert(c.phys == lo);
+    const uint64_t va = 0x800100002000ull;   // upper half, as RADV maps
+    uint64_t *pte = o.vmPte(c, va, true);
+    assert(pte && !*pte && c.used == 4);
+    *pte = 0x123456000ull | 0x77;
+    uint64_t tbl = c.phys;
+    for (int shift = 39; shift >= 21; shift -= 9) {   // every PDE: a pool page, VALID only
+        const uint64_t e = o.ptTable(c, tbl)[(va >> shift) & 511];
+        assert((e & 0xfff) == 1);
+        tbl = e & kPtAddrMask;
+        assert(tbl >= lo && tbl < hi);
+    }
+    assert(o.ptTable(c, tbl) + ((va >> 12) & 511) == pte && o.vmPte(c, va, false) == pte);
+    assert(!o.ptTable(c, o.fbPhys) && !o.ptTable(c, hi) && !o.ptTable(c, lo - 4096) && !o.ptTable(c, 0x1000));
+    PhxBringup::VmCtx d; d.phys = o.ptTablePhys(d, 0); d.used = 1;   // a second context gets its own pages
+    assert(d.phys >= lo && d.phys < hi && d.phys != c.phys);
+    unsigned walks = 0;
+    for (uint64_t v = 1; v < 64 && o.vmPte(d, v << 39, true); v++)
+        walks++;
+    assert(walks == (o.kPtvPages - 5) / 3);   // the pool runs out cleanly: 4 + 1 pages taken before
+    assert(!o.vmPte(d, 63ull << 39, true) && o.vmPte(c, va, false) == pte && *pte == (0x123456000ull | 0x77));
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
