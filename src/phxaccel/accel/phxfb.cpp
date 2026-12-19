@@ -23,6 +23,7 @@
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
 #include "phx_panel_timing.h"
+#include "localdp.h"
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -109,6 +110,7 @@ private:
     uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
     static constexpr uint64_t kFrameNs = 16666667ull;   // 60 Hz, when the refresh cannot be measured
     uint64_t fFrameNs = kFrameNs;
+    bool fNative=false, fBusyDP=false;
     uint32_t fRefreshMilliHz = 60000, fHTotal = 0, fVTotal = 0;
     phx::PanelTiming fPanelTiming = {};
     bool fPanelTimingValid = false;
@@ -289,6 +291,10 @@ private:
         IOSleep(2000);
         const uint32_t c1 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t1 = mach_absolute_time();
         const auto timingAfter = phx::readOtgTiming(r);
+        union {char text[16]; int value;} choice={};
+        bool candidate=fWidth==2560 && fHeight==1440 && mm->getLength()>=0x5800*4 &&
+          PE_parse_boot_argn("phxdp",choice.text,sizeof choice) && (choice.value==144 || !strncmp(choice.text,"144t",5)) &&
+          LocalDP::Pipe{(volatile uint32_t *)mm->getVirtualAddress()}.matches(0);
         mm->release();
         uint64_t ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
         const uint32_t frames = (c1 - c0) & 0xffffff;
@@ -297,6 +303,10 @@ private:
         static const uint32_t kStd[] = { 48000, 50000, 60000, 75000, 90000, 100000, 120000, 144000, 165000, 240000 };
         for (uint32_t k : kStd) if (mhz > k * 49 / 50 && mhz < k * 51 / 50) { mhz = k; break; }
         if (mhz < 24000 || mhz > 360000) { PFBLOG("refresh: %u mHz measured, out of range - 60 Hz assumed", mhz); return; }
+        fNative=candidate && mhz==144000 && ht==2640 && vt==1480;
+        setProperty("PhxDPLinkMatched",candidate);
+        setProperty("PhxDPModesEnabled",fNative);
+        fSelected=1;
         fRefreshMilliHz = mhz; fHTotal = ht; fVTotal = vt;
         fFrameNs = 1000000000000ull / mhz;
         fPanelTimingValid = phx::decodePanelTiming(timingBefore, timingAfter, fWidth, fHeight, mhz, fPanelTiming);
@@ -304,6 +314,7 @@ private:
     }
 
 public:
+    bool nativeDP()const{return fNative;}
     uint32_t currentRefreshMilliHz() const { return fRefreshMilliHz; }
 
     void applyRefreshUpdate(uint32_t mhz) {
@@ -427,19 +438,24 @@ public:
     }
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { return 1; }
-    IOReturn getDisplayModes(IODisplayModeID *modes) override { if (modes) modes[0] = 1; return kIOReturnSuccess; }
+    int fSelected=1;
+    bool accepts(int id)const{return id==1 || (fNative && (id==2 || id==3));}
+    IOItemCount getDisplayModeCount() override {return fNative?3:1;}
+    IOReturn getDisplayModes(IODisplayModeID *modes) override {
+        if(modes){modes[0]=1;if(fNative){modes[1]=2;modes[2]=3;}}
+        return kIOReturnSuccess;
+    }
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
-        if (mode != 1 || !info) return kIOReturnBadArgument;
+        if (!accepts(mode) || !info) return kIOReturnBadArgument;
         bzero(info, sizeof(*info));
         info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
-        info->refreshRate = (IOFixed1616)(((uint64_t)fRefreshMilliHz << 16) / 1000);
-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kFramebufferSupportsGammaCorrection;
+        info->refreshRate = (IOFixed1616)(((uint64_t)(fNative ? LocalDP::timings[mode-1].refreshMilliHz() : fRefreshMilliHz) << 16) / 1000);
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kFramebufferSupportsGammaCorrection | (mode==1?kDisplayModeDefaultFlag:0);
         return kIOReturnSuccess;
     }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override {
-        if (mode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+        if (!accepts(mode) || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
         bzero(pi, sizeof(*pi));
         pi->bytesPerRow = fRowBytes; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
         pi->componentCount = 3; pi->bitsPerComponent = 8;
@@ -448,14 +464,50 @@ public:
         pi->activeWidth = fWidth; pi->activeHeight = fHeight;
         return kIOReturnSuccess;
     }
-    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { if (mode) *mode = 1; if (depth) *depth = 0; return kIOReturnSuccess; }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { if (mode) *mode = fSelected; if (depth) *depth = 0; return kIOReturnSuccess; }
     IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
-    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+        if(depth || !accepts(mode))return kIOReturnUnsupportedMode;
+        if(__atomic_test_and_set(&fBusyDP,__ATOMIC_ACQUIRE))return kIOReturnBusy;
+        IOReturn rc=kIOReturnSuccess;
+        if(mode!=fSelected){
+            rc=kIOReturnNotReady;
+            auto mm=(!fStopping && !fBlDark && fPCI)?
+                fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5):nullptr;
+            if(mm && mm->getLength()>=0x5800*4){
+                LocalDP::Pipe hw{(volatile uint32_t *)mm->getVirtualAddress()};
+                if(hw.matches(fSelected-1)){
+                    if(hw.program(mode-1)){
+                        fSelected=mode;
+                        const auto &m=LocalDP::timings[mode-1];
+                        fHTotal=m.hTotal; fVTotal=m.vTotal; fPanelTimingValid=false;
+                        applyRefreshUpdate(m.refreshMilliHz()); rc=kIOReturnSuccess;
+                    }else{
+                        if(!hw.program(fSelected-1)) PFBLOG("DP recovery failed");
+                        rc=kIOReturnIOError;
+                    }
+                }
+            }
+            OSSafeReleaseNULL(mm);
+        }
+        __atomic_clear(&fBusyDP,__ATOMIC_RELEASE);
+        return rc;
+    }
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
-        if (mode != 1 || !info) return kIOReturnUnsupportedMode;
+        if (!accepts(mode) || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
-        if (fPanelTimingValid) {
+        if(fNative){
+            const auto &m=LocalDP::timings[mode-1];
+            auto &t=info->detailedInfo.v2;
+            t.pixelClock=m.pixelKhz*1000ull;
+            t.horizontalActive=m.hActive;t.horizontalBlanking=m.hTotal-m.hActive;
+            t.horizontalSyncOffset=m.hFrontPorch;t.horizontalSyncPulseWidth=m.hSync;
+            t.verticalActive=m.vActive;t.verticalBlanking=m.vTotal-m.vActive;
+            t.verticalSyncOffset=m.vFrontPorch;t.verticalSyncPulseWidth=m.vSync;
+            t.signalConfig=kIODigitalSignal;t.horizontalSyncConfig=kIOSyncPositivePolarity;
+            info->flags=kIODetailedTimingValid;
+        }else if (fPanelTimingValid) {
             const auto &p = fPanelTiming;
             auto &t = info->detailedInfo.v2;
             t.pixelClock = p.pixelClock;
@@ -601,8 +653,8 @@ public:
     IOReturn connectFlags(IOIndex connectIndex, IODisplayModeID mode, IOOptionBits *flags) override {
         if (!flags) return kIOReturnBadArgument;
         *flags = 0;
-        if (connectIndex == 0 && mode == 1) {
-            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+        if (connectIndex == 0 && accepts(mode)) {
+            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode==1?kDisplayModeDefaultFlag:0);
         } else if (connectIndex == 1 && mode == 2) {
             *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
         }
@@ -1040,6 +1092,7 @@ static int phxfb_refresh_sysctl SYSCTL_HANDLER_ARGS
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
     if (!gPhxPrimaryFB) return ENODEV;
+    if (gPhxPrimaryFB->nativeDP()) return EBUSY;
     if (v != 1 && (v < 24000 || v > 360000)) return EINVAL;
     gPhxPrimaryFB->applyRefreshUpdate((uint32_t)v);
     return 0;
