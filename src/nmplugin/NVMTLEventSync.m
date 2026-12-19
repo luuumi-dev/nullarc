@@ -323,7 +323,15 @@ static int nvmtl_skip_empty_on(void) {
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
-    static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
+    // Keep WindowServer on its existing default. Applications may explicitly opt out
+    // when consumers already synchronize on completion and prefer the lower latency.
+    static dispatch_once_t publicationOnce;
+    static BOOL after;
+    dispatch_once(&publicationOnce, ^{
+        const char *override = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
+        const char *process = getprogname();
+        after = override ? override[0] == '1' : (process && strcmp(process, "WindowServer") != 0);
+    });
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
