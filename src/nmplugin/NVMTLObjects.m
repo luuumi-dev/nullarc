@@ -928,6 +928,11 @@ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf && !r->_bufCopy) return;
+    if (r->_bufCopy && cb->_bufInCount) {
+        void *rp = (__bridge void *)r;
+        for (uint8_t i = 0; i < cb->_bufInCount; i++)
+            if (cb->_bufInSeen[i] == rp) { cb->_bufInSeen[i] = cb->_bufInSeen[--cb->_bufInCount]; break; }
+    }
     if (!cb->_surfDirty) cb->_surfDirty = [NSMutableSet new];
     [cb->_surfDirty addObject:r];
 }
@@ -1058,6 +1063,14 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
+    if (!r->_bufCopy && (!r->_surf || r->_hostOn)) return;
+    if (cb && r->_bufCopy) {
+        void *rp = (__bridge void *)r;
+        for (uint8_t i = 0; i < cb->_bufInCount; i++) if (cb->_bufInSeen[i] == rp) return;
+        [t nvmtlSurfaceIn];
+        if (cb->_bufInCount < 16) cb->_bufInSeen[cb->_bufInCount++] = rp;
+        return;
+    }
     if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of that earlier GPU write. Queue order or the application's event supplies the dependency.

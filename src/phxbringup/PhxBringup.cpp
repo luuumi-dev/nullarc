@@ -122,7 +122,7 @@ public:
     uint32_t vmidAlloc();
     bool vmidFree(uint32_t vmid, uint64_t lastSeq);
     void deferClient(IOAccelPhxNativeClient *client);
-    IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size);
+    IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, bool readOnly = false);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
     uint64_t gpuRetired() const;
@@ -247,6 +247,7 @@ private:
         uint32_t bits;
         uint8_t *kva;             // the kernel's view of the BO; NULL for host imports, which the kernel never reads
         bool host;
+        bool ro;
     };
     struct Map {
         bool used;
@@ -864,7 +865,7 @@ IOReturn PhxBringup::claimAccel() {
     return kIOReturnSuccess;
 }
 
-IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size) {
+IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, bool readOnly) {
     if (!md || !size || ((va | off | size) & 4095) ||
         !phxRangeFits(off, size, md->getLength()) || !phxRangeFits(va, size, 1ull << 48))
         return kIOReturnBadArgument;
@@ -888,7 +889,8 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
             r = kIOReturnNoMemory;
             break;
         }
-        *pte = (pa & kPtAddrMask) | kPteSysFlags;
+        const uint64_t pteFlags = readOnly ? (kPteSysFlags & ~0x40ull) : kPteSysFlags;
+        *pte = (pa & kPtAddrMask) | pteFlags;
         flushLine(pte);
     }
     if (r != kIOReturnSuccess) {
@@ -1877,16 +1879,25 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
         h++;
     if (h >= PHXN_MAX_BOS)
         return kIOReturnNoResources;
+    bool ro = false;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionInOut, task);
     if (!md)
         return kIOReturnNoMemory;
-    const IOReturn r = md->prepare();
+    IOReturn r = md->prepare();
     if (r != kIOReturnSuccess) {
         md->release();
-        return r;
+        md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionOut, task);
+        if (!md)
+            return kIOReturnNoMemory;
+        r = md->prepare();
+        if (r != kIOReturnSuccess) {
+            md->release();
+            return r;
+        }
+        ro = true;
     }
     hostUsed += size;
-    bos[h] = Bo{md, size, 2, 0, nullptr, true};
+    bos[h] = Bo{md, size, 2, 0, nullptr, true, ro};
     a->scalarOutput[0] = h;
     a->scalarOutput[1] = size;
     a->scalarOutput[2] = 0;
@@ -1935,7 +1946,7 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
             return kIOReturnNoMemory;
         maps[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags};
         if (owner->gpuReady()) {
-            const IOReturn r = ensureVmid() ? owner->vmMap(vmid, va, b->md, v->offset_in_bo, v->map_size) : kIOReturnNoResources;
+            const IOReturn r = ensureVmid() ? owner->vmMap(vmid, va, b->md, v->offset_in_bo, v->map_size, b->ro) : kIOReturnNoResources;
             if (r != kIOReturnSuccess) {
                 if (r != kIOReturnTimeout)
                     maps[freei].used = false;

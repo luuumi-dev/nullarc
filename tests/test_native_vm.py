@@ -53,12 +53,12 @@ struct PhxBringup {
     bool vmFlushTlb(unsigned) { assert(gpuLock->held); tlbs++; return flushOk; }
     bool gpuReady() { return true; }
     IOReturn vmUnmap(uint32_t, uint64_t, uint64_t);
-    IOReturn vmMap(uint32_t, uint64_t, IOMemoryDescriptor *, uint64_t, uint64_t);
+    IOReturn vmMap(uint32_t, uint64_t, IOMemoryDescriptor *, uint64_t, uint64_t, bool = false);
 };
 struct IOExternalMethodArguments { void *structureInput; };
 bool shape(IOExternalMethodArguments *, unsigned, unsigned, unsigned, unsigned) { return true; }
 struct IOAccelPhxNativeClient {
-    struct Bo { uint64_t size=8192; IOMemoryDescriptor *md; } bo;
+    struct Bo { uint64_t size=8192; IOMemoryDescriptor *md; bool ro=false; } bo;
     struct Map {
         bool used; uint32_t handle; uint64_t va,size,off; uint32_t flags;
     } maps[1]{};
@@ -109,7 +109,14 @@ int main() {
     assert(!owner.ptes[0] && !owner.ptes[1]);
     md.failPage=-1;
     assert(client.doGemVa(&args)==0 && client.maps[0].used);
-    assert(owner.ptes[0] && owner.ptes[1] && !owner.gpuLock->held);
+    assert(owner.ptes[0] && owner.ptes[1] && (owner.ptes[0] & 0x40ull) && !owner.gpuLock->held);
+    input.operation=PHX_AMDGPU_VA_OP_UNMAP;
+    assert(client.doGemVa(&args)==0 && !client.maps[0].used);
+    client.bo.ro=true;
+    input.operation=PHX_AMDGPU_VA_OP_MAP;
+    assert(client.doGemVa(&args)==0 && client.maps[0].used);
+    assert(owner.ptes[0] && !(owner.ptes[0] & 0x40ull) && !(owner.ptes[1] & 0x40ull));
+    client.bo.ro=false;
     input.operation=PHX_AMDGPU_VA_OP_UNMAP;
     owner.flushOk=false;
     assert(client.doGemVa(&args)==kIOReturnTimeout && client.maps[0].used);
