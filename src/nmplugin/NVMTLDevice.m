@@ -918,24 +918,33 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // panel then copied the write-combined result again (2026-10-20). NVMTL_NO_SURFACE_HOST=1 keeps the copies.
     static int hostOn = -1;
     if (hostOn < 0) hostOn = nvmtl_vk_vendor() == 0x1002 && !getenv("NVMTL_NO_SURFACE_HOST");
-    nvk_buffer copyBuf = { 0 }; size_t copyRow = 0;   // the imported pages, kept for a private image's GPU copies
-    if (hostOn && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1) {
-        void *base = IOSurfaceGetBaseAddress(surf);
-        const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf), al = nvmtl_vk_host_import_align();
-        // the surface is mapped in whole pages: its allocation rounded up to the import alignment is still its own
-        const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
-        if (base && al && !((uintptr_t)base & (al - 1)) && alloc && (size_t)w * (bpp ? bpp : 4) <= row
-            && h <= sh && row % 32 == 0 && row * (h - 1) + (size_t)w * (bpp ? bpp : 4) <= alloc) {
-            nvk_buffer hb;
-            if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
-                if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {
-                    t->_hostBuf = hb; t->_hostOn = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
-                    static unsigned long long nh; static unsigned said;
-                    if (said++ < 8 || ++nh % 2000 == 0)
-                        nvlog("surface %u %ux%u pitch %zu -> its own pages (host import, no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);
-                    return 0;
+    nvk_buffer copyBuf = { 0 }; size_t copyRow = 0, copyOff = 0;   // the imported pages, kept for a private image's GPU copies
+    if (hostOn && surf) {
+        const size_t pcount = IOSurfaceGetPlaneCount(surf);
+        const BOOL multi = pcount > 1;
+        if (!multi ? (plane == 0) : (plane < pcount)) {
+            void *base = IOSurfaceGetBaseAddress(surf);
+            void *pbase = multi ? IOSurfaceGetBaseAddressOfPlane(surf, plane) : base;
+            const size_t row = multi ? IOSurfaceGetBytesPerRowOfPlane(surf, plane) : IOSurfaceGetBytesPerRow(surf);
+            const size_t sh = multi ? IOSurfaceGetHeightOfPlane(surf, plane) : IOSurfaceGetHeight(surf);
+            const size_t al = nvmtl_vk_host_import_align();
+            const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
+            const size_t planeOff = (base && pbase && (uintptr_t)pbase >= (uintptr_t)base) ? ((uintptr_t)pbase - (uintptr_t)base) : (size_t)-1;
+            const size_t pxBytes = (size_t)w * (bpp ? bpp : 4);
+            if (base && pbase && al && !((uintptr_t)base & (al - 1)) && alloc && planeOff <= alloc
+                && pxBytes <= row && h <= sh && row * (h - 1) + pxBytes <= alloc - planeOff) {
+                nvk_buffer hb;
+                if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
+                    if (!multi && planeOff == 0 && row % 32 == 0
+                        && !nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {
+                        t->_hostBuf = hb; t->_hostOn = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
+                        static unsigned long long nh; static unsigned said;
+                        if (said++ < 8 || ++nh % 2000 == 0)
+                            nvlog("surface %u %ux%u pitch %zu -> its own pages (host import, no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);
+                        return 0;
+                    }
+                    copyBuf = hb; copyRow = row; copyOff = planeOff;   // GPU copy over imported pages (multi-plane YUV or non-256B pitch)
                 }
-                copyBuf = hb; copyRow = row;   // no linear image at this pitch (RADV wants 256-byte rows)
             }
         }
     }
@@ -974,7 +983,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     const int rc = nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
     if (copyBuf.buf) {
         if (rc) nvmtl_vk_buffer_destroy(&copyBuf);
-        else { t->_hostBuf = copyBuf; t->_hostCopy = YES; t->_hostRow = copyRow; }
+        else { t->_hostBuf = copyBuf; t->_hostCopy = YES; t->_hostRow = copyRow; t->_hostOff = copyOff; }
     }
     return rc;
 }
