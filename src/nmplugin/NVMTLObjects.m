@@ -1062,7 +1062,7 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
-    [t nvmtlSurfaceIn];
+    [t nvmtlSurfaceInForCB:cb];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
 static int nvmtl_noseed(void) { static uint64_t next; static int on; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -1260,7 +1260,8 @@ static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
     }
     return h;
 }
-- (void)nvmtlSurfaceIn {
+- (void)nvmtlSurfaceIn { [self nvmtlSurfaceInForCB:nil]; }
+- (void)nvmtlSurfaceInForCB:(NVMTLCommandBuffer *)cb {
     NVMTLTexture *r = _parent ? _parent : self;
     if (r->_bufCopy) {   // refilled when the buffer's bytes differ from what the image last matched (no seed to compare)
         @synchronized (r) {
@@ -1284,12 +1285,23 @@ static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
           r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return; } }
+    if (cb && cb->_c.cb && !cb->_c.in_rp && r->_hostCopy) {
+        const size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+        const uint32_t seed = IOSurfaceGetSeed(r->_surf);
+        if (row == r->_hostRow && !nvmtl_vk_cmd_image_host_upload(&cb->_c, &r->_i, &r->_hostBuf, r->_hostOff, row)) {
+            nvmtl_retain_resource(cb, r);
+            r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
+            g_surfin_copy++; if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
+            static unsigned na; if (na++ < 6 || na % 2000 == 0) nvlog("G13 surface-in async #%u: %ux%u surface %p plane %lu off %zu seed %u (in-CB GPU copy)", na, r->_i.w, r->_i.h, (void *)r->_surf, (unsigned long)r->_plane, r->_hostOff, seed);
+            return;
+        }
+    }
     uint32_t seed = 0;
     if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { nvlog("G13 surface-in: IOSurfaceLock FAILED"); return; }
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
-    if (r->_hostCopy && row == r->_hostRow) rc = nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_hostBuf, 0, row, 1);
+    if (r->_hostCopy && row == r->_hostRow) rc = nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_hostBuf, r->_hostOff, row, 1);
     if (rc && base && row) rc = nvmtl_vk_image_write(r->_q, &r->_i, base, row);
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
@@ -1363,7 +1375,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
-    if (r->_hostCopy && row == r->_hostRow) rc = nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_hostBuf, 0, row, 0);
+    if (r->_hostCopy && row == r->_hostRow) rc = nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_hostBuf, r->_hostOff, row, 0);
     if (rc && base && row) rc = nvmtl_vk_image_read(r->_q, &r->_i, base, row);
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
