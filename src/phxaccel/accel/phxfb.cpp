@@ -57,9 +57,16 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_hdmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
             NULL, 0, phxfb_hdmi_sysctl, "I",
             "1 = spawn PhxHDMIHead (external 1080p60 HDMI head), 0 = terminate it");
 
+int phxReprobeRefresh();
+uint32_t phxCurrentRefreshMilliHz();
+static int phxfb_reprobe_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_refresh_reprobe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_reprobe_sysctl, "I",
+            "write 1 = re-measure OTG0 refresh and update VBL/timing; reads current refresh in mHz");
+
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
-                                              &sysctl__debug_phxfb_hdmi };
+                                              &sysctl__debug_phxfb_hdmi, &sysctl__debug_phxfb_refresh_reprobe };
 
 // The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
 // GPU driver through ATIF (AFN7), and the firmware leaves the PWM on at full duty (period 4000, 12 bits). It is set as
@@ -267,7 +274,8 @@ private:
     // the panel scanned at 120 (OTG frame counter: 392 frames in 3.28 s), and WindowServer composited at 60 fps (2026-10-20).
     // Read-only: OTG0's H/V totals (DCN 3.1.4: segment 2 base 0x34c0 + 0x1b2a / 0x1b2f) and its frame counter (+0x1b4c)
     // over ~2 s: a one-frame endpoint error is 0.42% at 120 Hz, versus 16.7% over 50 ms.
-    void measureRefresh() {
+public:
+    void measureRefresh(unsigned sampleMs = 2000) {
         fPanelTimingValid = false;
         fPanelTiming = {};
         IOMemoryMap *mm = fPCI ? fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
@@ -282,7 +290,7 @@ private:
         }
         const uint32_t ht = r[0x34c0 + 0x1b2a] + 1, vt = r[0x34c0 + 0x1b2f] + 1;
         const uint32_t c0 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t0 = mach_absolute_time();
-        IOSleep(2000);
+        IOSleep(sampleMs);
         const uint32_t c1 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t1 = mach_absolute_time();
         const auto timingAfter = phx::readOtgTiming(r);
         mm->release();
@@ -297,6 +305,15 @@ private:
         fFrameNs = 1000000000000ull / mhz;
         fPanelTimingValid = phx::decodePanelTiming(timingBefore, timingAfter, fWidth, fHeight, mhz, fPanelTiming);
         PFBLOG("refresh: OTG0 %ux%u totals, %u frames in %llu us -> %u.%03u Hz", ht, vt, frames, ns / 1000, mhz / 1000, mhz % 1000);
+    }
+    uint32_t refreshMilliHz() const { return fRefreshMilliHz; }
+    void reprobeRefresh() {
+        measureRefresh(1000);
+        setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
+        if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }
+        nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
+        fVblNext = 0;
+        PFBLOG("reprobe: now %u.%03u Hz (frameNs %llu)", fRefreshMilliHz / 1000, fRefreshMilliHz % 1000, (unsigned long long)fFrameNs);
     }
 
 public:
@@ -1005,6 +1022,27 @@ static int phxfb_hdmi_sysctl SYSCTL_HANDLER_ARGS
     if (v != 0 && v != 1) return EINVAL;
     int r = phxSpawnHdmi(v);
     return r ? EIO : 0;
+}
+
+int phxReprobeRefresh()
+{
+    if (!gPhxPrimaryFB) return -1;
+    gPhxPrimaryFB->reprobeRefresh();
+    return 0;
+}
+
+uint32_t phxCurrentRefreshMilliHz()
+{
+    return gPhxPrimaryFB ? gPhxPrimaryFB->refreshMilliHz() : 0;
+}
+
+static int phxfb_reprobe_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = (int)phxCurrentRefreshMilliHz();
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 1) return EINVAL;
+    return phxReprobeRefresh() ? ENXIO : 0;
 }
 
 // The panel's brightness as a display parameter. IOGraphics looks for parameter handlers under the framebuffer, and
