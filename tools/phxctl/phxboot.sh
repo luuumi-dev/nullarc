@@ -58,8 +58,8 @@ $G/phxctl/mesboot claim || gpu_fail "accelerator claim failed"
 # no BO cache flushing per submit/wait (the GPU maps system memory snooped): 41 fps window drag instead of 13, and no
 # artifacts seen (2026-10-20)
 sysctl -w debug.phxbos_flush=0 >/dev/null 2>&1
-for i in $(seq 1 20); do ioreg -rc NMXAccel -d0 | grep -q NMXAccel && break; sleep 1; done
-if ! ioreg -rc NMXAccel -d0 | grep -q NMXAccel; then
+for i in $(seq 1 20); do ioreg -rc NMXAccel -d0 | grep -q NMXAccel && sysctl -n debug.nvaccelfb >/dev/null 2>&1 && break; sleep 1; done
+if ! ioreg -rc NMXAccel -d0 | grep -q NMXAccel || ! sysctl -n debug.nvaccelfb >/dev/null 2>&1; then
     gpu_fail "NMXAccel did not start"
 fi
 if [ $M2 = 1 ]; then
