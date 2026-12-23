@@ -184,12 +184,29 @@ static PFN_vkCmdBuildAccelerationStructuresKHR pvkCmdBuildAccelerationStructures
 static PFN_vkGetAccelerationStructureDeviceAddressKHR pvkGetAccelerationStructureDeviceAddressKHR;
 static PFN_vkCmdCopyAccelerationStructureKHR pvkCmdCopyAccelerationStructureKHR;
 #define NVMTL_VRAM_NONIMAGE (2655ull << 20)
+static int g_integrated;
+int nvmtl_vk_is_integrated(void) { return g_integrated; }
+uint64_t nvmtl_vk_vram_bytes(void);
 #define NVMTL_VRAM_HEADROOM_DEFAULT (1024ull << 20)
+static int nvmtl_vk_headroom_overridden(void)
+{
+    static int ovr = -1;
+    if (ovr < 0) { const char *e = getenv("NVMTL_VRAM_HEADROOM_MB"); ovr = (e && *e) ? 1 : 0; }
+    return ovr;
+}
 static uint64_t nvmtl_vk_headroom(void)
 {
     static long long ovr = -2;
     if (ovr == -2) { const char *e = getenv("NVMTL_VRAM_HEADROOM_MB"); ovr = (e && *e) ? atoll(e) : -1; }
-    return ovr >= 0 ? (uint64_t)ovr << 20 : NVMTL_VRAM_HEADROOM_DEFAULT;
+    if (ovr >= 0) return (uint64_t)ovr << 20;
+    if (g_integrated) return 0;
+    uint64_t card = nvmtl_vk_vram_bytes();
+    if (card && card < (8ull << 30)) {
+        uint64_t h = card / 8;
+        if (h < (32ull << 20)) h = card / 4;
+        return h;
+    }
+    return NVMTL_VRAM_HEADROOM_DEFAULT;
 }
 #define NVMTL_VRAM_HEADROOM nvmtl_vk_headroom()
 static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out);
@@ -790,6 +807,7 @@ static int nvmtl_vk_initialize(void)
         g_pdev = VK_NULL_HANDLE; return -1;
     }
     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
+    g_integrated = (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     g_lim = pp.limits;
     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };
       VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm };
@@ -1714,6 +1732,13 @@ static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_
 }
 static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out)
 {
+    if (g_integrated && !nvmtl_vk_headroom_overridden()) {
+        if (freev_out) *freev_out = nvmtl_vk_vram_bytes();
+        if (bud_out) *bud_out = nvmtl_vk_vram_bytes();
+        if (used_out) *used_out = g_vram_bytes;
+        if (measured_out) *measured_out = 0;
+        return 0;
+    }
     uint64_t bud = 0, used = 0;
     int measured = nvmtl_vk_vram_budget(&bud, &used);
     uint64_t card = nvmtl_vk_vram_bytes();
@@ -1783,6 +1808,12 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
                (unsigned long long)(freev >> 20), what, (unsigned long long)(mr->size >> 20),
                (unsigned long long)(NVMTL_VRAM_HEADROOM >> 20), (unsigned long long)(used >> 20),
                (unsigned long long)(bud >> 20), measured ? "measured" : "estimated");
+    if (!gate && r == VK_ERROR_OUT_OF_DEVICE_MEMORY && nvmtl_reclaim_hook && !t_in_reclaim) {
+        t_in_reclaim = 1;
+        uint64_t freed = nvmtl_reclaim_hook(mr->size);
+        t_in_reclaim = 0;
+        if (freed) r = pvkAllocateMemory(g_dev, &mai, NULL, mem);
+    }
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && nvmtl_res2_evict_hook && !t_in_reclaim && !nvmtl_res2_evict_off()) {
         t_in_reclaim = 1;
         const uint64_t freed = nvmtl_res2_evict_hook(mr->size | (1ull << 63));
