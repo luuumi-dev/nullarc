@@ -928,13 +928,20 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             const size_t row = multi ? IOSurfaceGetBytesPerRowOfPlane(surf, plane) : IOSurfaceGetBytesPerRow(surf);
             const size_t sh = multi ? IOSurfaceGetHeightOfPlane(surf, plane) : IOSurfaceGetHeight(surf);
             const size_t al = nvmtl_vk_host_import_align();
-            const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
-            const size_t planeOff = (base && pbase && (uintptr_t)pbase >= (uintptr_t)base) ? ((uintptr_t)pbase - (uintptr_t)base) : (size_t)-1;
+            const size_t alloc = IOSurfaceGetAllocSize(surf);
+            const size_t planeOff0 = (base && pbase && (uintptr_t)pbase >= (uintptr_t)base) ? ((uintptr_t)pbase - (uintptr_t)base) : (size_t)-1;
             const size_t pxBytes = (size_t)w * (bpp ? bpp : 4);
-            if (base && pbase && al && !((uintptr_t)base & (al - 1)) && alloc && planeOff <= alloc
-                && pxBytes <= row && h <= sh && row * (h - 1) + pxBytes <= alloc - planeOff) {
+            if (base && pbase && al && !((uintptr_t)base & (al - 1)) && alloc && planeOff0 <= alloc
+                && pxBytes <= row && h <= sh && row * (h - 1) + pxBytes <= alloc - planeOff0) {
+                // For multi-plane surfaces, import only the page-aligned span covering this plane
+                // rather than the whole surface twice (saves ~50% GPU VA and wired-page usage).
+                const size_t impStart = multi ? (planeOff0 & ~(al - 1)) : 0;
+                const size_t impEndRaw = multi ? (planeOff0 + row * (h - 1) + pxBytes) : alloc;
+                const size_t span = ((impEndRaw - impStart) + al - 1) & ~(al - 1);
+                const size_t planeOff = planeOff0 - impStart;
+                void *impBase = (uint8_t *)base + impStart;
                 nvk_buffer hb;
-                if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
+                if (!nvmtl_vk_buffer_import_host(impBase, span, &hb)) {
                     if (!multi && planeOff == 0 && row % 32 == 0
                         && !nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {
                         t->_hostBuf = hb; t->_hostOn = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
