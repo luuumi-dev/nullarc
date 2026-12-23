@@ -33,6 +33,8 @@ rm -rf "$P/PhxGPU/NVMTLDriver.bundle/Contents/Resources/sass"
 codesign --force --sign - "$P/PhxGPU/NVMTLDriver.bundle" >/dev/null 2>&1
 # Mesa RADV, the Vulkan loader and its ICD manifest; not air-opt (an Apple binary) and not the shader caches
 for f in libvulkan_radeon.dylib radeon_icd.json nvrm610.conf; do cp "$H/nvmtl/$f" "$P/PhxGPU/nvmtl/"; done
+python3 "$R/tools/release/strip_radv_flat_binds.py" "$P/PhxGPU/nvmtl/libvulkan_radeon.dylib"
+codesign --force --sign - "$P/PhxGPU/nvmtl/libvulkan_radeon.dylib" >/dev/null 2>&1
 L=$(readlink "$H/nvmtl/libvulkan.1.dylib"); cp "$H/nvmtl/$L" "$P/PhxGPU/nvmtl/"
 ln -s "$L" "$P/PhxGPU/nvmtl/libvulkan.1.dylib"; ln -s libvulkan.1.dylib "$P/PhxGPU/nvmtl/libvulkan.dylib"
 

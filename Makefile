@@ -60,6 +60,7 @@ test: $(TESTS) test-panel-timing
 	python3 tests/test_native_submit.py
 	python3 tests/test_install_safety.py
 	python3 tests/test_release_pci_matches.py
+	python3 tests/test_strip_radv_flat_binds.py
 	python3 tests/test_ue200watch.py
 	python3 tests/test_phxboot_watch.py
 	python3 tests/test_render_encoding_failure.py
