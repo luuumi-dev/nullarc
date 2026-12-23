@@ -71,8 +71,8 @@ static constexpr uint32_t kGcVersion = (11u << 16) | (0u << 8) | 1u;
 // Pools reported to RADV. E1 backs every BO with system memory, so these are budgets, not hardware:
 // BAR0 is 256 MiB on this machine, the UMA carve-out 6 GiB.
 static constexpr uint64_t kVisTotal = 256ull << 20;
-static constexpr uint64_t kHiTotal = 1536ull << 20;
-static constexpr uint64_t kGttCap = 512ull << 20;
+static constexpr uint64_t kHiTotal = 3072ull << 20;
+static constexpr uint64_t kGttCap = 1024ull << 20;
 static constexpr uint64_t kGttMaxBo = 256ull << 20;
 static constexpr uint64_t kHostCap = 4096ull << 20, kHostMaxBo = 1024ull << 20;   // host imports, per client
 static constexpr uint64_t kVaMask = (1ull << 48) - 1;
@@ -184,12 +184,13 @@ private:
     // A context's page tables, in physically contiguous 64 KiB chunks allocated as it maps (most contexts need one or
     // two): a single 4 MiB contiguous pool per context failed once memory was fragmented. Table i is page i % 16 of
     // chunk i / 16; table 0 is the root.
-    static constexpr uint32_t kPtChunkBytes = 64u << 10, kPtChunkPages = kPtChunkBytes / 4096, kPtChunks = 64;
+    static constexpr uint32_t kPtChunkBytes = 64u << 10, kPtChunkPages = kPtChunkBytes / 4096, kPtChunks = 512;
     struct VmCtx {
-        IOBufferMemoryDescriptor *chunk[kPtChunks];
-        uint64_t chunkPhys[kPtChunks];
+        IOBufferMemoryDescriptor **chunk;
+        uint64_t *chunkPhys;
         uint64_t phys;                    // the root table
         uint32_t pages, used;
+        mutable uint32_t lastChunk;
         bool busy;
         uint32_t hw;                      // the hardware VMID pointed at these tables, 0 = none
     };
@@ -456,9 +457,14 @@ void PhxBringup::stop(IOService *provider) {
     }
     gq[0].ready = gq[1].ready = false;
     for (VmCtx &c : vm) {
-        for (IOBufferMemoryDescriptor *b : c.chunk)
-            if (b)
-                b->release();
+        if (c.chunk) {
+            for (uint32_t k = 0; k < kPtChunks; k++)
+                if (c.chunk[k])
+                    c.chunk[k]->release();
+            IOFree(c.chunk, sizeof(IOBufferMemoryDescriptor *) * kPtChunks);
+        }
+        if (c.chunkPhys)
+            IOFree(c.chunkPhys, sizeof(uint64_t) * kPtChunks);
         c = VmCtx{};
     }
     for (HwVmid &h : hwv)
@@ -645,9 +651,16 @@ static inline void flushLine(const volatile void *p) {
 }
 
 uint64_t *PhxBringup::ptTable(const VmCtx &c, uint64_t phys) const {
+    if (!c.chunk || !c.chunkPhys)
+        return nullptr;
+    const uint32_t lc = c.lastChunk;
+    if (lc < kPtChunks && c.chunk[lc] && phys - c.chunkPhys[lc] < kPtChunkBytes)
+        return reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(c.chunk[lc]->getBytesNoCopy()) + (phys - c.chunkPhys[lc]));
     for (uint32_t i = 0; i < kPtChunks && c.chunk[i]; i++)
-        if (phys - c.chunkPhys[i] < kPtChunkBytes)
+        if (phys - c.chunkPhys[i] < kPtChunkBytes) {
+            c.lastChunk = i;
             return reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(c.chunk[i]->getBytesNoCopy()) + (phys - c.chunkPhys[i]));
+        }
     return nullptr;
 }
 
@@ -656,6 +669,15 @@ uint64_t PhxBringup::ptTablePhys(VmCtx &c, uint32_t i) {
     const uint32_t k = i / kPtChunkPages;
     if (k >= kPtChunks)
         return 0;
+    if (!c.chunk) {
+        c.chunk = static_cast<IOBufferMemoryDescriptor **>(IOMallocZero(sizeof(IOBufferMemoryDescriptor *) * kPtChunks));
+        c.chunkPhys = static_cast<uint64_t *>(IOMallocZero(sizeof(uint64_t) * kPtChunks));
+        if (!c.chunk || !c.chunkPhys) {
+            if (c.chunk) { IOFree(c.chunk, sizeof(IOBufferMemoryDescriptor *) * kPtChunks); c.chunk = nullptr; }
+            if (c.chunkPhys) { IOFree(c.chunkPhys, sizeof(uint64_t) * kPtChunks); c.chunkPhys = nullptr; }
+            return 0;
+        }
+    }
     if (!c.chunk[k]) {
         IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kPtChunkBytes, kPtAddrMask);
@@ -718,7 +740,7 @@ uint32_t PhxBringup::vmidAlloc() {
         VmCtx &c = vm[i];
         if (c.busy)
             continue;
-        if (!c.chunk[0]) {
+        if (!c.chunk || !c.chunk[0]) {
             c.phys = ptTablePhys(c, 0);
             if (!c.phys)
                 break;
@@ -796,7 +818,7 @@ bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
         return true;
     }
     VmCtx &c = vm[handle - 1];
-    for (uint32_t k = 0; k < kPtChunks && c.chunk[k] && k * kPtChunkPages < c.used; k++) {
+    for (uint32_t k = 0; c.chunk && k < kPtChunks && c.chunk[k] && k * kPtChunkPages < c.used; k++) {
         const uint32_t n = c.used - k * kPtChunkPages < kPtChunkPages ? c.used - k * kPtChunkPages : kPtChunkPages;
         uint8_t *p = static_cast<uint8_t *>(c.chunk[k]->getBytesNoCopy());
         bzero(p, static_cast<size_t>(n) * 4096);
