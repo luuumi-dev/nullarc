@@ -65,6 +65,9 @@ fi
 if [ $M2 = 1 ]; then
     sysctl -w debug.nvaccelfb=1 >/dev/null || m2_fail "framebuffer preparation failed"; sleep 1
     sysctl -w debug.nvaccel_iop=1 >/dev/null || m2_fail "scanout preparation failed"; sysctl -w debug.nvaccelfb=3 >/dev/null || m2_fail "framebuffer arming failed"; sleep 1
+    if [ -e $G/phxboot-120hz ] && [ -x $G/phxctl/phxedp120 ] && [ -s $G/fw/dcn_3_1_4_dmcub.bin ]; then
+        $G/phxctl/phxedp120 --boot $G/fw/dcn_3_1_4_dmcub.bin --keep && sysctl -w debug.phxfb_refresh_reprobe=1 >/dev/null 2>&1 || true
+    fi
     sysctl -w debug.phxagdc=1 >/dev/null || m2_fail "AGDC arming failed"; sleep 1
     # frames copied with SSE streaming loads (XMM saved around them): 1.0 ms a frame against 2.1 (2026-10-20)
     sysctl -w debug.nvaccel_iop_sse=1 >/dev/null
