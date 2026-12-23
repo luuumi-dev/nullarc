@@ -239,7 +239,7 @@ private:
 
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         PhxAMDFB *me = (PhxAMDFB *)p0;
-        if (me->fStopping || me->fBlDark) return;
+        if (me->fStopping) return;
         const uint64_t at = mach_absolute_time(), due = me->fVblNext;
         uint64_t near; nanoseconds_to_absolutetime(50000, &near);
         if (gVblStaged && due > at + near) { thread_call_enter_delayed(me->fVblTimer, due); return; }   // an early stage
@@ -355,13 +355,7 @@ public:
             backlightWrite(0);
         } else {
             fBlDark = false;
-            fVblNext = 0;
             backlightWrite(fBlSaved ? fBlSaved : kBlMax);
-            if (fVblTimer) {
-                uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d);
-                fVblNext = d;
-                thread_call_enter_delayed(fVblTimer, d);
-            }
         }
         if (fBacklight) fBacklight->setProperty("PhxDark", fBlDark);
         PFBLOG("backlight: display power %s, level %u", on ? "on" : "off", fBlSaved);
