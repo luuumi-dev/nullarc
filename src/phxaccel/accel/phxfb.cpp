@@ -239,7 +239,7 @@ private:
 
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         PhxAMDFB *me = (PhxAMDFB *)p0;
-        if (me->fStopping || me->fBlDark) return;
+        if (me->fStopping) return;
         const uint64_t at = mach_absolute_time(), due = me->fVblNext;
         uint64_t near; nanoseconds_to_absolutetime(50000, &near);
         if (gVblStaged && due > at + near) { thread_call_enter_delayed(me->fVblTimer, due); return; }   // an early stage
@@ -355,13 +355,7 @@ public:
             backlightWrite(0);
         } else {
             fBlDark = false;
-            fVblNext = 0;
             backlightWrite(fBlSaved ? fBlSaved : kBlMax);
-            if (fVblTimer) {
-                uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d);
-                fVblNext = d;
-                thread_call_enter_delayed(fVblTimer, d);
-            }
         }
         if (fBacklight) fBacklight->setProperty("PhxDark", fBlDark);
         PFBLOG("backlight: display power %s, level %u", on ? "on" : "off", fBlSaved);
@@ -501,17 +495,13 @@ public:
         return kIOReturnSuccess;
     }
 
-    // power and connection answers: acknowledge at once, never queue on the controller thread.
-    // On wake, deliver DidWake, set pagingState, and wake WindowServer sleeping on fServerConnect.
+    // Acknowledge IOService PM transitions immediately without blocking IOGraphicsWorkLoop (matches PhxHDMIHead;
+    // avoids MachineState=6 deadlock between IOFramebuffer::powerStateWillChangeTo and WindowServer's
+    // IOFBSetAttributeForFramebuffer during display sleep).
+    IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) override { return kIOPMAckImplied; }
+    IOReturn powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *) override { return kIOPMAckImplied; }
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
         displayPower(ordinal != 0);
-        if (ordinal) {
-            if (!pagingState && fSysSlept) { fSysSlept = false; familyDidWake(); }
-            else handleEvent(kIOFBNotifyDidPowerOn);
-        } else {
-            fSysSlept = true;
-            handleEvent(kIOFBNotifyWillPowerOff);
-        }
         return kIOPMAckImplied;
     }
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
@@ -519,13 +509,6 @@ public:
         if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
         if (attribute == kIOPowerAttribute) {
             displayPower(value != 0);
-            if (value) {
-                if (!pagingState && fSysSlept) { fSysSlept = false; familyDidWake(); }
-                else handleEvent(kIOFBNotifyDidPowerOn);
-                return kIOReturnSuccess;
-            }
-            fSysSlept = true;
-            handleEvent(kIOFBNotifyWillPowerOff);
             return kIOReturnSuccess;
         }
         return IOFramebuffer::setAttribute(attribute, value);
