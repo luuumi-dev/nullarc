@@ -339,7 +339,7 @@ bool PhxBringup::start(IOService *provider) {
         }
     }
     PMinit();
-    this->joinPMtree(provider);
+    provider->joinPMtree(this);
     static IOPMPowerState pmStates[2] = {
         { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         { 1, IOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
