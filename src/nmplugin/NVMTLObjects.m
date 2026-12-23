@@ -318,9 +318,11 @@ static int nvmtl_res2_on(void) {
         gRes2Cold = c && *c ? strtoull(c, NULL, 10) : 600;
         gRes2Hot = h && *h ? strtoull(h, NULL, 10) : 120;
         gRes2Margin = (m && *m ? strtoull(m, NULL, 10) : 256) << 20;
-        gRes2On = !(e && e[0] == '1');
-        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB",
-              gRes2On ? "ON" : "OFF", e ? e : "unset", (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
+        if (e && *e) gRes2On = (e[0] != '1');
+        else gRes2On = !nvmtl_vk_is_integrated();
+        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s%s) - cold %llu ticks, hot %llu ticks, margin %llu MB",
+              gRes2On ? "ON" : "OFF", e ? e : "unset", (!e && nvmtl_vk_is_integrated()) ? ", integrated UMA default OFF" : "",
+              (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
     }
     return gRes2On;
 }
