@@ -501,17 +501,13 @@ public:
         return kIOReturnSuccess;
     }
 
-    // power and connection answers: acknowledge at once, never queue on the controller thread.
-    // On wake, deliver DidWake, set pagingState, and wake WindowServer sleeping on fServerConnect.
+    // Acknowledge IOService PM transitions immediately without blocking IOGraphicsWorkLoop (matches PhxHDMIHead;
+    // avoids MachineState=6 deadlock between IOFramebuffer::powerStateWillChangeTo and WindowServer's
+    // IOFBSetAttributeForFramebuffer during display sleep).
+    IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) override { return kIOPMAckImplied; }
+    IOReturn powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *) override { return kIOPMAckImplied; }
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
         displayPower(ordinal != 0);
-        if (ordinal) {
-            if (!pagingState && fSysSlept) { fSysSlept = false; familyDidWake(); }
-            else handleEvent(kIOFBNotifyDidPowerOn);
-        } else {
-            fSysSlept = true;
-            handleEvent(kIOFBNotifyWillPowerOff);
-        }
         return kIOPMAckImplied;
     }
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
@@ -519,13 +515,6 @@ public:
         if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
         if (attribute == kIOPowerAttribute) {
             displayPower(value != 0);
-            if (value) {
-                if (!pagingState && fSysSlept) { fSysSlept = false; familyDidWake(); }
-                else handleEvent(kIOFBNotifyDidPowerOn);
-                return kIOReturnSuccess;
-            }
-            fSysSlept = true;
-            handleEvent(kIOFBNotifyWillPowerOff);
             return kIOReturnSuccess;
         }
         return IOFramebuffer::setAttribute(attribute, value);
