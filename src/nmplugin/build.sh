@@ -4,6 +4,6 @@
 set -eu
 cd "$(dirname "$0")"
 VK=${1:-$HOME/gpu/Vulkan-Headers/include}
-xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation -I"$VK" \
+xcrun clang -arch x86_64 -bundle -fobjc-arc -O2 -Wno-protocol -Wno-incomplete-implementation -I"$VK" \
   -o NVMTLDriver.new NVMTLDevice.m -framework CoreFoundation -framework Foundation -framework IOKit -framework IOSurface -framework Metal
 echo "built $(pwd)/NVMTLDriver.new"
