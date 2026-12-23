@@ -392,13 +392,21 @@ static NSString *nvmtl_spvcache_path(NSData *air, NSString *stage) {
 @implementation NVMTLAirDigest
 @end
 static const void *NVMTL_AIRDIGEST_KEY = &NVMTL_AIRDIGEST_KEY;
+static BOOL nvmtl_str_is_immutable(NSString *s) {
+    // Foundation's immutable __NSCFString inherits from NSMutableString, so
+    // isKindOfClass:[NSMutableString class] is YES even for immutable strings.
+    // [s copy] returns self in O(1) for immutable strings and allocates a
+    // distinct copy only for genuinely mutable NSMutableString instances.
+    return [s copy] == s;
+}
 static NVMTLAirDigest *nvmtl_air_state(NSString *ll) {
     if (!ll) return nil;
     // Keep the state only on long strings that cannot change: for a short one the hash costs less than the lookup (and a
     // tagged-pointer string cannot hold an associated object), and a state kept on a mutable string would go stale.
-    const BOOL cacheable = ll.length >= 4096 && ![ll isKindOfClass:[NSMutableString class]];
-    NVMTLAirDigest *d = cacheable ? objc_getAssociatedObject(ll, NVMTL_AIRDIGEST_KEY) : nil;
+    const BOOL longStr = ll.length >= 4096;
+    NVMTLAirDigest *d = longStr ? objc_getAssociatedObject(ll, NVMTL_AIRDIGEST_KEY) : nil;
     if (d) return d;
+    const BOOL cacheable = longStr && nvmtl_str_is_immutable(ll);
     NSData *air = [ll dataUsingEncoding:NSUTF8StringEncoding];
     if (!air) return nil;
     d = [NVMTLAirDigest new];
@@ -2002,14 +2010,23 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
 // 26 that is the system's icon and Liquid Glass shaders: icons missing pieces, glass menus drawn as a flat tint.
 // The translator lists the references itself, so ask it. The known messages stay as a fallback for a translator
 // that cannot answer, so a query that cannot run never reads as "no references".
+static const void *NVMTL_VREF_KEY = &NVMTL_VREF_KEY;
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why)
 {
     if (air.length && nvmtl_xlate_ready() && xlate_vrefs) {
+        const BOOL longStr = air.length >= 64;
+        NSNumber *cached = longStr ? objc_getAssociatedObject(air, NVMTL_VREF_KEY) : nil;
+        if (cached) return cached.boolValue;
         uint8_t *out = NULL; size_t len = 0; char e[256] = {0};
         if (xlate_vrefs(air.UTF8String, &out, &len, e, sizeof e) == 0) {
             id refs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:len] options:0 error:NULL];
             xlate_free(out, len);
-            if ([refs isKindOfClass:[NSArray class]]) return [(NSArray *)refs count] > 0;
+            if ([refs isKindOfClass:[NSArray class]]) {
+                const BOOL has = [(NSArray *)refs count] > 0;
+                if (longStr && nvmtl_str_is_immutable(air))
+                    objc_setAssociatedObject(air, NVMTL_VREF_KEY, @(has), OBJC_ASSOCIATION_RETAIN);
+                return has;
+            }
         }
     }
     return why && ([why rangeOfString:@"visible function reference"].location != NSNotFound
