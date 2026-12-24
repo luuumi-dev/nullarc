@@ -1058,7 +1058,13 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
-    if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
+    if (!r->_bufCopy && (!r->_surf || r->_hostOn)) return;
+    if (r->_bufCopy) {
+        if (cb && r->_bufHashed && r->_bufCheckedSeq == cb->_cbSeq) return;
+        [t nvmtlSurfaceInForCB:cb];
+        return;
+    }
+    if (cb && [cb->_surfOverwrites containsObject:r]) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
@@ -1260,17 +1266,21 @@ static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
     }
     return h;
 }
-- (void)nvmtlSurfaceIn {
+- (void)nvmtlSurfaceIn { [self nvmtlSurfaceInForCB:nil]; }
+- (void)nvmtlSurfaceInForCB:(id)cbObj {
+    NVMTLCommandBuffer *cb = (NVMTLCommandBuffer *)cbObj;
     NVMTLTexture *r = _parent ? _parent : self;
     if (r->_bufCopy) {   // refilled when the buffer's bytes differ from what the image last matched (no seed to compare)
         @synchronized (r) {
+        if (cb && r->_bufHashed && r->_bufCheckedSeq == cb->_cbSeq) return;
         const uint8_t *p = nvmtl_buftex_bytes(r);
         const uint64_t h = p ? nvmtl_buftex_hash(r, p) : 0;
-        if (r->_bufHashed && (!p || h == r->_bufHash)) return;   // unchanged, or only the GPU can change it
+        if (r->_bufHashed && (!p || h == r->_bufHash)) { if (cb) r->_bufCheckedSeq = cb->_cbSeq; return; }   // unchanged, or only the GPU can change it
         nvmtl_buffer_sync_in(r->_backBuf);   // a no-copy buffer whose pages were not imported is a copy: bring it up first
         if (nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_backBuf->_b, r->_backOff, r->_backBPR, 1))
             { static int said; if (said++ < 4) nvlog("buffer texture copy: refill FAILED (%ux%u at offset %lu, bytesPerRow %lu)", r->_i.w, r->_i.h, (unsigned long)r->_backOff, (unsigned long)r->_backBPR); return; }
         r->_bufHash = h; r->_bufHashed = YES;
+        if (cb) r->_bufCheckedSeq = cb->_cbSeq;
         }
         return;
     }
@@ -5020,6 +5030,8 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (unsigned long long)protectionOptions { return 0; }
 - (instancetype)init {
     if ((self = [super init])) {
+        static _Atomic uint64_t gCbSeq;
+        _cbSeq = atomic_fetch_add_explicit(&gCbSeq, 1, memory_order_relaxed) + 1;
         _completionCondition = [NSCondition new];
         // Made here, never lazily: two threads encoding into one command buffer could each find it nil and store
         // their own set, and the set that lost was freed with the resources only it held (and under the other
