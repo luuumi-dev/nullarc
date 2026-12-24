@@ -49,6 +49,12 @@ SYSCTL_INT(_debug, OID_AUTO, phx_hang_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gHangMs,
            "ms without progress before a hung submission's waves are killed (0 off)");
 SYSCTL_INT(_debug, OID_AUTO, phx_hang_kills, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gHangKills, 0,
            "hung submissions whose waves were killed");
+static int gWaitSpinUs = 150;
+static int gWaitStepUs = 200;
+SYSCTL_INT(_debug, OID_AUTO, phx_wait_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitSpinUs, 0,
+           "us to spin-poll GPU fence before sleeping (0..1000, default 150)");
+SYSCTL_INT(_debug, OID_AUTO, phx_wait_step_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitStepUs, 0,
+           "us precision sleep step for GPU fence wait (50..2000, default 200)");
 // GC 11.0.1 registers (segment 0 base 0x1260, segment 1 base 0xa000)
 static constexpr uint32_t kRegSqCmd = 0x1260 + 0x111b, kRegRlcSafeMode = 0xa000 + 0x0980;
 static volatile UInt32 gSysctlUp;
@@ -94,6 +100,7 @@ public:
     bool beginAccess();
     void endAccess();
     bool isStopped() const { return __atomic_load_n(&stopped, __ATOMIC_ACQUIRE); }
+    uint64_t waitGpuSeq(uint64_t target, uint64_t timeoutNs);
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
 
     bool claimSession();
@@ -147,6 +154,8 @@ private:
     IOPCIDevice *pci{nullptr};
     IOMemoryMap *mmio{nullptr};
     IOLock *smuLock{nullptr};
+    IOLock *waitLock{nullptr};
+    int waitEvent{0};
     // UMA carve-out ("VRAM"): GPU MC address range and the system physical address behind it.
     uint64_t fbMcBase{0}, fbSize{0}, fbPhys{0};
     // BAR0 framebuffer aperture: the CPU window into the first fbAperLen bytes of VRAM. It is an MMIO
@@ -361,6 +370,7 @@ bool PhxBringup::start(IOService *provider) {
     doorbellMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
     smuLock = IOLockAlloc();
     gpuLock = IOLockAlloc();
+    waitLock = IOLockAlloc();
     uint32_t dbg = 0;
     debug = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
     if (mmio) {
@@ -436,6 +446,8 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_unregister_oid(&sysctl__debug_phx_hang_ms);
         sysctl_unregister_oid(&sysctl__debug_phx_hang_kills);
+        sysctl_unregister_oid(&sysctl__debug_phx_wait_spin_us);
+        sysctl_unregister_oid(&sysctl__debug_phx_wait_step_us);
         gSysctlUp = 0;
     }
     if (quarantine) {
@@ -466,6 +478,10 @@ void PhxBringup::stop(IOService *provider) {
     if (gpuLock) {
         IOLockFree(gpuLock);
         gpuLock = nullptr;
+    }
+    if (waitLock) {
+        IOLockFree(waitLock);
+        waitLock = nullptr;
     }
     if (doorbellMap) {
         doorbellMap->release();
@@ -1428,6 +1444,8 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_register_oid(&sysctl__debug_phx_hang_ms);
         sysctl_register_oid(&sysctl__debug_phx_hang_kills);
+        sysctl_register_oid(&sysctl__debug_phx_wait_spin_us);
+        sysctl_register_oid(&sysctl__debug_phx_wait_step_us);
     }
     if (type != PHXN_UC_TYPE)
         return kIOReturnBadArgument;
@@ -2382,6 +2400,51 @@ IOReturn IOAccelPhxNativeClient::doSurfGpuMark(IOExternalMethodArguments *a) {
     return kIOReturnSuccess;
 }
 
+uint64_t PhxBringup::waitGpuSeq(uint64_t target, uint64_t timeoutNs) {
+    uint64_t retired = gpuRetired();
+    if (retired >= target || timeoutNs == 0)
+        return retired;
+    const uint64_t startAbs = mach_absolute_time();
+    uint64_t timeoutAbs = 0;
+    nanoseconds_to_absolutetime(timeoutNs, &timeoutAbs);
+    const uint64_t endAbs = startAbs + timeoutAbs;
+    int spinUs = gWaitSpinUs;
+    if (spinUs < 0) spinUs = 0; else if (spinUs > 1000) spinUs = 1000;
+    int stepUs = gWaitStepUs;
+    if (stepUs < 50) stepUs = 50; else if (stepUs > 2000) stepUs = 2000;
+    uint64_t spinAbs = 0, slowAbs = 0;
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(spinUs) * 1000ull, &spinAbs);
+    nanoseconds_to_absolutetime(4000000ull, &slowAbs);
+    const uint64_t spinEnd = startAbs + spinAbs;
+    const uint64_t slowStart = startAbs + slowAbs;
+    while (retired < target) {
+        const uint64_t now = mach_absolute_time();
+        if (now >= endAbs) break;
+        if (now < spinEnd) {
+            IODelay(15);
+        } else if (waitLock) {
+            const uint32_t curUs = (now < slowStart) ? static_cast<uint32_t>(stepUs) : 500u;
+            uint64_t dl = 0;
+            clock_interval_to_deadline(curUs, kMicrosecondScale, &dl);
+            if (dl > endAbs) dl = endAbs;
+            IOLockLock(waitLock);
+            retired = gpuRetired();
+            if (retired < target)
+                IOLockSleepDeadline(waitLock, &waitEvent, dl, THREAD_UNINT);
+            IOLockUnlock(waitLock);
+        } else {
+            IOSleep(1);
+        }
+        retired = gpuRetired();
+    }
+    if (retired >= target && waitLock) {
+        IOLockLock(waitLock);
+        IOLockWakeup(waitLock, &waitEvent, false);
+        IOLockUnlock(waitLock);
+    }
+    return retired;
+}
+
 IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
     if (!hello)
         return kIOReturnNotReady;
@@ -2404,19 +2467,7 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         uint64_t timeout = a->scalarInput[1];
         if (timeout > PHXN_WAIT_CAP_NS)
             timeout = PHXN_WAIT_CAP_NS;
-        uint64_t retired = owner->gpuRetired();
-        for (uint64_t waited = 0; retired < target && waited < timeout; ) {
-            if (waited < 1000000ull) {
-                // Short wait (< 1 ms): fast poll with 50 us delay for low latency
-                IODelay(50);
-                waited += 50000ull;
-            } else {
-                // Extended wait (>= 1 ms): yield CPU to scheduler to avoid starving WindowServer & system threads
-                IOSleep(1);
-                waited += 1000000ull;
-            }
-            retired = owner->gpuRetired();
-        }
+        uint64_t retired = owner->waitGpuSeq(target, timeout);
         if (retired >= target) {
             // drop CPU cache lines so the CPU sees what the GPU wrote; under the lock, as another thread of the same
             // client (WindowServer) freed a BO mid-flush and the walk dereferenced its NULL descriptor (panic 2026-10-20)
