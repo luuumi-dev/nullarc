@@ -215,6 +215,9 @@ SYSCTL_INT(_debug, OID_AUTO, phx_gfx_idle_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &gGf
            "idle SoftMax GFXCLK in MHz when GPU queues are idle (0 off)");
 SYSCTL_INT(_debug, OID_AUTO, phx_gfx_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gGfxIdleMs, 0,
            "ms of GPU queue inactivity before dropping SoftMax GFXCLK");
+static int gFclkActiveMhz = 1600;
+SYSCTL_INT(_debug, OID_AUTO, phx_fclk_active_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &gFclkActiveMhz, 0,
+           "active HardMin FCLK in MHz while GPU is busy (0 = SMU auto, default 1600)");
 static volatile UInt32 gSysctlUp;
 
 // psp_gfx_rb_frame (64 B) — the ring entry the PSP reads. Only 5 fields are set; the rest stay zero
@@ -623,6 +626,7 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_gfx_cg);
         sysctl_unregister_oid(&sysctl__debug_phx_gfx_idle_mhz);
         sysctl_unregister_oid(&sysctl__debug_phx_gfx_idle_ms);
+        sysctl_unregister_oid(&sysctl__debug_phx_fclk_active_mhz);
         gSysctlUp = 0;
     }
     if (quarantine) {
@@ -1263,6 +1267,11 @@ void PhxBringup::gfxBoostTick(thread_call_param_t self, thread_call_param_t) {
         return;
     uint32_t resp = 0, after = 0;
     me->smuMessage(PHX_PPSMC_SetSoftMaxGfxClk, 0xFFFFu, &resp, &after);
+    const int fclkMhz = gFclkActiveMhz;
+    if (fclkMhz > 0) {
+        me->smuMessage(PHX_PPSMC_SetSoftMaxFclkByFreq, 0xFFFFu, &resp, &after);
+        me->smuMessage(PHX_PPSMC_SetHardMinFclkByFreq, static_cast<uint32_t>(fclkMhz), &resp, &after);
+    }
 }
 
 void PhxBringup::gfxClockCheck() {
@@ -1298,11 +1307,16 @@ void PhxBringup::gfxClockCheck() {
         return;
     uint32_t resp = 0, after = 0;
     smuMessage(PHX_PPSMC_SetSoftMaxGfxClk, static_cast<uint32_t>(idleMhz), &resp, &after);
+    if (gFclkActiveMhz > 0)
+        smuMessage(PHX_PPSMC_SetHardMinFclkByFreq, 0u, &resp, &after);
     if (resp == 1) {
         __atomic_store_n(&gfxClockIdle, 1, __ATOMIC_RELEASE);
         if (__atomic_load_n(&lastSubmitAbs, __ATOMIC_ACQUIRE) != snapSubmit) {
-            if (__atomic_exchange_n(&gfxClockIdle, 0, __ATOMIC_ACQ_REL) == 1)
+            if (__atomic_exchange_n(&gfxClockIdle, 0, __ATOMIC_ACQ_REL) == 1) {
                 smuMessage(PHX_PPSMC_SetSoftMaxGfxClk, 0xFFFFu, &resp, &after);
+                if (gFclkActiveMhz > 0)
+                    smuMessage(PHX_PPSMC_SetHardMinFclkByFreq, static_cast<uint32_t>(gFclkActiveMhz), &resp, &after);
+            }
         }
     }
 }
@@ -1703,6 +1717,7 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phx_gfx_cg);
         sysctl_register_oid(&sysctl__debug_phx_gfx_idle_mhz);
         sysctl_register_oid(&sysctl__debug_phx_gfx_idle_ms);
+        sysctl_register_oid(&sysctl__debug_phx_fclk_active_mhz);
     }
     if (type != PHXN_UC_TYPE)
         return kIOReturnBadArgument;
