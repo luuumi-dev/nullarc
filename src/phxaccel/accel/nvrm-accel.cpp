@@ -1223,11 +1223,20 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     struct NVRMVramRequest q;
     for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
     q.version = NVRM_VRAM_ABI_VERSION;
-    IOReturn ret = a->askFramebufferForScanout(&q, fb);
-    if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
+    bool dbFlip = false;
+    {
+        static const OSSymbol *sGetBack = nullptr;
+        if (!sGetBack) { const OSSymbol *t = OSSymbol::withCStringNoCopy("phxGetBackScanout"); if (t && !OSCompareAndSwapPtr(nullptr, (void *)t, (void *volatile *)&sGetBack)) t->release(); }
+        if (sGetBack && fb->callPlatformFunction(sGetBack, false, &q, nullptr, nullptr, nullptr) == kIOReturnSuccess && q.kva && q.pitch >= 4 && q.height)
+            dbFlip = true;
+    }
+    if (!dbFlip) {
+        IOReturn ret = a->askFramebufferForScanout(&q, fb);
+        if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
+    }
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
-    nvAccelIopHome(fb, head);
+    if (!dbFlip) nvAccelIopHome(fb, head);
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
@@ -1291,6 +1300,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     }
     if (sse) nvIopSSEEnd(xmmSave);
     __asm__ __volatile__("sfence" ::: "memory");   // the frame is in DRAM before the transaction completes
+    if (dbFlip) {
+        static const OSSymbol *sFlip = nullptr;
+        if (!sFlip) { const OSSymbol *t = OSSymbol::withCStringNoCopy("phxFlipScanout"); if (t && !OSCompareAndSwapPtr(nullptr, (void *)t, (void *volatile *)&sFlip)) t->release(); }
+        if (sFlip) fb->callPlatformFunction(sFlip, false, (void *)(uintptr_t)q.allocationCookie, nullptr, nullptr, nullptr);
+    }
     fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
     {
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
