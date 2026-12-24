@@ -522,6 +522,46 @@ static bool nvmtl_process_is_allowed(void)
     return ok;
 }
 
+@interface NVMTLFileLibEntry : NSObject {
+@public
+    struct stat _st;
+    NSData *_ckey, *_raw;
+    NSDictionary *_fns, *_stages, *_airs;
+    NSArray *_externs;
+}
+@end
+@implementation NVMTLFileLibEntry @end
+static os_unfair_lock gFileLibLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString *, NVMTLFileLibEntry *> *gFileLibCache;
+static NSMutableArray<NSString *> *gFileLibOrder;
+static NVMTLLibrary *nvmtl_filelib_lookup(NSString *fp, const struct stat *s0, BOOL keepRaw) {
+    if (!fp.length || !s0 || getenv("NVMTL_NO_LIBMEMO")) return nil;
+    NVMTLFileLibEntry *e = nil;
+    os_unfair_lock_lock(&gFileLibLock);
+    if (gFileLibCache) e = gFileLibCache[fp];
+    os_unfair_lock_unlock(&gFileLibLock);
+    if (!e || !nvmtl_stat_same(&e->_st, s0)) return nil;
+    NVMTLLibrary *lib = [NVMTLLibrary new];
+    lib->_fns = e->_fns; lib->_stages = e->_stages; lib->_airs = e->_airs; lib->_externs = e->_externs;
+    if (keepRaw) lib->_raw = e->_raw; else lib->_rawPath = [fp copy];
+    objc_setAssociatedObject(lib, &gNVMTLLibKeyAssoc, e->_ckey, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(lib, &gNVMTLLibFileAssoc, @[[fp copy], [NSData dataWithBytes:s0 length:sizeof *s0]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return lib;
+}
+static void nvmtl_filelib_store(NSString *fp, const struct stat *s0, NSData *ckey, NSData *raw,
+                                NSDictionary *fns, NSDictionary *stages, NSDictionary *airs, NSArray *externs) {
+    if (!fp.length || !s0 || !ckey || !fns || getenv("NVMTL_NO_LIBMEMO")) return;
+    NVMTLFileLibEntry *e = [NVMTLFileLibEntry new];
+    e->_st = *s0; e->_ckey = ckey; e->_raw = raw; e->_fns = fns; e->_stages = stages; e->_airs = airs; e->_externs = externs;
+    os_unfair_lock_lock(&gFileLibLock);
+    if (!gFileLibCache) { gFileLibCache = [NSMutableDictionary new]; gFileLibOrder = [NSMutableArray new]; }
+    if (!gFileLibCache[fp]) {
+        if (gFileLibOrder.count >= 32) { [gFileLibCache removeObjectForKey:gFileLibOrder.firstObject]; [gFileLibOrder removeObjectAtIndex:0]; }
+        [gFileLibOrder addObject:[fp copy]];
+    }
+    gFileLibCache[fp] = e;
+    os_unfair_lock_unlock(&gFileLibLock);
+}
 @implementation NVMTLDevice
 + (void)load {
     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
@@ -861,9 +901,18 @@ static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
-    } else
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
-    nvmtl_alloc_ok();
+    } else {
+        const uint32_t tw = (uint32_t)d.width, th = (uint32_t)d.height, tmips = (uint32_t)d.mipmapLevelCount;
+        const uint32_t ttype = (uint32_t)d.textureType, tlayers = nvmtl_vk_layers_for_desc(ttype, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+        const BOOL canPool = (d.storageMode == MTLStorageModePrivate && !t->_drawable && !t->_fbo);
+        const uint32_t pkey[9] = { tw, th, vkf, bpp, (uint32_t)a8, tmips, (uint32_t)wantStex, ttype, tlayers };
+        BOOL pooled = canPool && nvmtl_privtex_take(pkey, &t->_i);
+        if (!pooled) {
+            if (nvmtl_vk_image_create_typed(tw, th, vkf, bpp, a8, tmips, wantStex, ttype, tlayers, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+            nvmtl_alloc_ok();
+        }
+        if (canPool) { t->_privParkable = YES; memcpy(t->_privKey, pkey, sizeof pkey); }
+    }
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage != 0;
     t->_usage = d.usage;
@@ -1385,11 +1434,17 @@ static BOOL nvmtl_nn_library(NSString *path) {
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err {
     if (err) *err = nil;
     if (nvmtl_nn_library(url.path)) return nvmtl_fail(err, @"newLibraryWithURL: neural-network kernels are not run on this GPU");
-    NSString *fp = url.isFileURL ? url.absoluteURL.path : nil; struct stat s0; int st0 = fp ? stat(fp.fileSystemRepresentation, &s0) : -1;
-    NSData *d = [NSData dataWithContentsOfURL:url];
+    NSString *fp = url.isFileURL ? url.absoluteURL.path : (url.path.length ? url.path : nil);
+    struct stat s0; int st0 = fp ? stat(fp.fileSystemRepresentation, &s0) : -1;
+    if (st0 == 0) {
+        NVMTLLibrary *hit = nvmtl_filelib_lookup(fp, &s0, YES);
+        if (hit) return hit;
+    }
+    NSData *d = (st0 == 0) ? [NSData dataWithContentsOfFile:fp options:NSDataReadingMappedIfSafe error:NULL]
+                           : [NSData dataWithContentsOfURL:url];
     if (!d && url.path.length) {
         fp = url.path; st0 = stat(fp.fileSystemRepresentation, &s0);
-        d = [NSData dataWithContentsOfFile:url.path];
+        d = [NSData dataWithContentsOfFile:url.path options:NSDataReadingMappedIfSafe error:NULL];
         if (d) nvlog("newLibraryWithURL: %s has no scheme - read %lu bytes by path instead",
                      url.path.UTF8String, (unsigned long)d.length);
     }
@@ -1398,7 +1453,9 @@ static BOOL nvmtl_nn_library(NSString *path) {
     NSData *ckey = (st0 == 0 ? nvmtl_libkey_for_file(fp, d, &s0) : nil) ?: nvmtl_lib_sha256(d);
     NSDictionary<NSString *, NSData *> *fns = nvmtl_translate_metallib_k(d, ckey, &stages, &airs);
     if (!fns) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithURL: translation produced nothing for %@", url.path]);
-    NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = nvmtl_externs_of_airs(airs);
+    NSArray *ext = nvmtl_externs_of_airs(airs);
+    if (st0 == 0) nvmtl_filelib_store(fp, &s0, ckey, d, fns, stages, airs, ext);
+    NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = ext;
     lib->_raw = d;
     objc_setAssociatedObject(lib, &gNVMTLLibKeyAssoc, ckey, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (st0 == 0) objc_setAssociatedObject(lib, &gNVMTLLibFileAssoc, @[[fp copy], [NSData dataWithBytes:&s0 length:sizeof s0]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1409,14 +1466,20 @@ static BOOL nvmtl_nn_library(NSString *path) {
     if (!path) return nvmtl_fail(err, @"newLibraryWithFile: nil path");
     if (nvmtl_nn_library(path)) return nvmtl_fail(err, @"newLibraryWithFile: neural-network kernels are not run on this GPU");
     struct stat s0; const int st0 = stat(path.fileSystemRepresentation, &s0);
-    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (st0 == 0) {
+        NVMTLLibrary *hit = nvmtl_filelib_lookup(path, &s0, NO);
+        if (hit) return hit;
+    }
+    NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
     if (!d) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithFile: cannot read %@", path]);
     NSDictionary *stages = nil, *airs = nil;
     NSData *ckey = (st0 == 0 ? nvmtl_libkey_for_file(path, d, &s0) : nil) ?: nvmtl_lib_sha256(d);
     NSDictionary<NSString *, NSData *> *fns = nvmtl_translate_metallib_k(d, ckey, &stages, &airs);
     if (!fns.count) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithFile: translation produced nothing for %@", path]);
     nvlog("newLibraryWithFile: %s -> %lu functions", path.UTF8String, (unsigned long)fns.count);
-    NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = nvmtl_externs_of_airs(airs);
+    NSArray *ext = nvmtl_externs_of_airs(airs);
+    if (st0 == 0) nvmtl_filelib_store(path, &s0, ckey, d, fns, stages, airs, ext);
+    NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = ext;
     lib->_rawPath = [path copy];
     objc_setAssociatedObject(lib, &gNVMTLLibKeyAssoc, ckey, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (st0 == 0) objc_setAssociatedObject(lib, &gNVMTLLibFileAssoc, @[lib->_rawPath, [NSData dataWithBytes:&s0 length:sizeof s0]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
