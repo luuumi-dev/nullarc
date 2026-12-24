@@ -34,6 +34,8 @@ void thread_call_free(void *) { callFrees++; }
 int gSysctlUp=0;
 int sysctl__debug_phxbos_flush, sysctl__debug_phxbos_flush_bytes;
 int sysctl__debug_phx_hang_ms, sysctl__debug_phx_hang_kills;
+int sysctl__debug_phx_cppc_des, sysctl__debug_phx_cppc_min, sysctl__debug_phx_cppc_epp;
+int sysctl__debug_phx_gfx_cg, sysctl__debug_phx_gfx_idle_mhz, sysctl__debug_phx_gfx_idle_ms;
 void sysctl_unregister_oid(int *) {}
 template<class... T> void IOLog(const char *, T...) {}
 struct IOService { unsigned superStops=0; void stop(IOService *) { superStops++; } };
@@ -51,6 +53,7 @@ struct PhxBringup : IOService {
     struct VmCtx { Resource *chunk[1]{}; } vm[1];
     struct HwVmid { unsigned ctx=0; } hwv[1];
     void *hangCall=this;
+    void *gfxBoostCall=nullptr;
     bool hangStop=false;
     unsigned retains=0, clears=0, pmStops=0;
     void retain() { retains++; }

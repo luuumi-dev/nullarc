@@ -51,6 +51,170 @@ SYSCTL_INT(_debug, OID_AUTO, phx_hang_kills, CTLFLAG_RD | CTLFLAG_LOCKED, (int *
            "hung submissions whose waves were killed");
 // GC 11.0.1 registers (segment 0 base 0x1260, segment 1 base 0xa000)
 static constexpr uint32_t kRegSqCmd = 0x1260 + 0x111b, kRegRlcSafeMode = 0xa000 + 0x0980;
+static constexpr uint32_t kRegSdma0RlcCgcgCtrl = 0x1260 + 0x005c;
+static constexpr uint32_t kRegCpRbWptrPollCntl = 0x1260 + 0x0f62;
+static constexpr uint32_t kRegCpIntCntl = 0x1260 + 0x1de9;
+static constexpr uint32_t kRegCpIntCntlRing0 = 0x1260 + 0x1e0a;
+static constexpr uint32_t kRegRlcPgCntl = 0xa000 + 0x4c43;
+static constexpr uint32_t kRegRlcCgttMgcgOverride = 0xa000 + 0x4c48;
+static constexpr uint32_t kRegRlcCgcgCglsCtrl = 0xa000 + 0x4c49;
+static constexpr uint32_t kRegRlcPgDelay3 = 0xa000 + 0x4c78;
+
+// ---- AMD Zen 4 CPPC Autonomous Boost (Family 19h / Phoenix) ------------------------------------------------
+extern "C" void mp_rendezvous_no_intrs(void (*action_func)(void *), void *arg);
+extern "C" int cpu_number(void);
+
+static inline uint64_t phxRdmsr(uint32_t msr) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+static inline void phxWrmsr(uint32_t msr, uint64_t val) {
+    __asm__ __volatile__("wrmsr" :: "c"(msr), "a"(static_cast<uint32_t>(val)), "d"(static_cast<uint32_t>(val >> 32)));
+}
+static inline void phxCpuid(uint32_t leaf, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    __asm__ __volatile__("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(0));
+}
+
+struct PhxCppcCtx {
+    uint32_t epp, minOvr, desOvr;
+    uint64_t plim, pctlBefore, pstatBefore, pstatAfter;
+    uint64_t cap1, enBefore, enAfter, reqBefore, reqAfter, cstat;
+    uint64_t raplUnit, pkgEnergy, coreEnergySum;
+    uint32_t cpusTouched, physCores;
+};
+
+static void phxCppcApplyOnCpu(void *arg) {
+    PhxCppcCtx *ctx = static_cast<PhxCppcCtx *>(arg);
+    const int cpu = cpu_number();
+    const uint64_t hwcr0 = phxRdmsr(0xC0010015u);
+    if (hwcr0 & (1ull << 25))
+        phxWrmsr(0xC0010015u, hwcr0 & ~(1ull << 25)); // clear CpbDis if firmware left boost disabled
+    const uint64_t plim = phxRdmsr(0xC0010061u);
+    const uint64_t pctl0 = phxRdmsr(0xC0010062u);
+    const uint64_t pstat0 = phxRdmsr(0xC0010063u);
+    phxWrmsr(0xC0010062u, 0);
+
+    const uint64_t cap1 = phxRdmsr(0xC00102B0u);
+    const uint64_t en0 = phxRdmsr(0xC00102B1u);
+    const uint64_t req0 = phxRdmsr(0xC00102B3u);
+    const uint32_t highest = static_cast<uint32_t>((cap1 >> 24) & 0xFFu);
+    const uint32_t nominal = static_cast<uint32_t>((cap1 >> 16) & 0xFFu);
+    const uint32_t lowNl = static_cast<uint32_t>((cap1 >> 8) & 0xFFu);
+    const uint32_t lowest = static_cast<uint32_t>(cap1 & 0xFFu);
+    uint64_t en1 = en0, req1 = req0;
+    if (highest && nominal && highest >= nominal) {
+        uint32_t minPerf = ctx->minOvr ? ctx->minOvr : (lowNl ? lowNl : (lowest ? lowest : 1u));
+        if (minPerf > highest) minPerf = highest;
+        uint32_t desPerf = ctx->desOvr;
+        if (desPerf > highest) desPerf = highest;
+        if (!(en0 & 1ull))
+            phxWrmsr(0xC00102B1u, 1ull);
+        req1 = (static_cast<uint64_t>(ctx->epp & 0xFFu) << 24)
+             | (static_cast<uint64_t>(desPerf & 0xFFu) << 16)
+             | (static_cast<uint64_t>(minPerf & 0xFFu) << 8)
+             | static_cast<uint64_t>(highest);
+        phxWrmsr(0xC00102B3u, req1);
+        en1 = phxRdmsr(0xC00102B1u);
+        req1 = phxRdmsr(0xC00102B3u);
+    }
+    const uint64_t pstat1 = phxRdmsr(0xC0010063u);
+    {
+        uint32_t a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+        phxCpuid(1u, &a1, &b1, &c1, &d1);
+        if (((b1 >> 24) & 1u) == 0u) {
+            __atomic_fetch_add(&ctx->coreEnergySum, phxRdmsr(0xC001029Au) & 0xFFFFFFFFull, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&ctx->physCores, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_fetch_add(&ctx->cpusTouched, 1u, __ATOMIC_RELAXED);
+    if (cpu == 0) {
+        ctx->plim = plim;
+        ctx->pctlBefore = pctl0; ctx->pstatBefore = pstat0; ctx->pstatAfter = pstat1;
+        ctx->cap1 = cap1; ctx->enBefore = en0; ctx->enAfter = en1;
+        ctx->reqBefore = req0; ctx->reqAfter = req1;
+        ctx->cstat = phxRdmsr(0xC00102B4u);
+        ctx->raplUnit = phxRdmsr(0xC0010299u);
+        ctx->pkgEnergy = phxRdmsr(0xC001029Bu);
+    }
+}
+
+static int gCppcEpp = 32;
+static int gCppcMin = 0;
+static int gCppcDes = 0;
+static int gGfxCg = 1;
+static int gGfxIdleMhz = 800;
+static int gGfxIdleMs = 500;
+
+static bool phxCppcSupported() {
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    phxCpuid(0, &a, &b, &c, &d);
+    if (b != 0x68747541u || d != 0x69746E65u || c != 0x444D4163u) return false;
+    phxCpuid(0x80000000u, &a, &b, &c, &d);
+    if (a < 0x80000008u) return false;
+    phxCpuid(0x80000008u, &a, &b, &c, &d);
+    return (b & (1u << 27)) != 0;
+}
+
+static void phxCppcApplyAll(uint32_t epp) {
+    if (!phxCppcSupported()) return;
+    PhxCppcCtx ctx{};
+    ctx.epp = epp;
+    ctx.minOvr = static_cast<uint32_t>(gCppcMin);
+    ctx.desOvr = static_cast<uint32_t>(gCppcDes);
+    mp_rendezvous_no_intrs(phxCppcApplyOnCpu, &ctx);
+    IOLog("PhxBringup: AMD CPPC (%u CPUs epp=%u min=%u des=%u): plim=0x%llx pctl=0x%llx pstat=0x%llx->0x%llx cap1=0x%08llx en=%llu->%llu req=0x%08llx->0x%08llx cstat=0x%llx raplUnit=0x%llx coreE=0x%llx(%u) pkgE=0x%llx\n",
+          ctx.cpusTouched, epp, ctx.minOvr, ctx.desOvr,
+          static_cast<unsigned long long>(ctx.plim),
+          static_cast<unsigned long long>(ctx.pctlBefore), static_cast<unsigned long long>(ctx.pstatBefore),
+          static_cast<unsigned long long>(ctx.pstatAfter), static_cast<unsigned long long>(ctx.cap1),
+          static_cast<unsigned long long>(ctx.enBefore), static_cast<unsigned long long>(ctx.enAfter),
+          static_cast<unsigned long long>(ctx.reqBefore), static_cast<unsigned long long>(ctx.reqAfter),
+          static_cast<unsigned long long>(ctx.cstat),
+          static_cast<unsigned long long>(ctx.raplUnit),
+          static_cast<unsigned long long>(ctx.coreEnergySum), ctx.physCores,
+          static_cast<unsigned long long>(ctx.pkgEnergy));
+}
+
+static int phxCppcEppSysctl SYSCTL_HANDLER_ARGS {
+    int v = gCppcEpp;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 255) return EINVAL;
+    gCppcEpp = v;
+    phxCppcApplyAll(static_cast<uint32_t>(v));
+    return 0;
+}
+static int phxCppcMinSysctl SYSCTL_HANDLER_ARGS {
+    int v = gCppcMin;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 255) return EINVAL;
+    gCppcMin = v;
+    phxCppcApplyAll(static_cast<uint32_t>(gCppcEpp));
+    return 0;
+}
+static int phxCppcDesSysctl SYSCTL_HANDLER_ARGS {
+    int v = gCppcDes;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 255) return EINVAL;
+    gCppcDes = v;
+    phxCppcApplyAll(static_cast<uint32_t>(gCppcEpp));
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_epp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN, nullptr, 0, phxCppcEppSysctl, "I",
+            "AMD CPPC autonomous EPP (0=max perf, 32=balanced-perf, 255=power-save)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN, nullptr, 0, phxCppcMinSysctl, "I",
+            "AMD CPPC min_perf override (0=lowNl)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_des, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN, nullptr, 0, phxCppcDesSysctl, "I",
+            "AMD CPPC des_perf override (0=autonomous)");
+SYSCTL_INT(_debug, OID_AUTO, phx_gfx_cg, CTLFLAG_RW | CTLFLAG_LOCKED, &gGfxCg, 0,
+           "enable GC 11.0.1 hardware clock/power gating on GFX adopt (0 off)");
+SYSCTL_INT(_debug, OID_AUTO, phx_gfx_idle_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &gGfxIdleMhz, 0,
+           "idle SoftMax GFXCLK in MHz when GPU queues are idle (0 off)");
+SYSCTL_INT(_debug, OID_AUTO, phx_gfx_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gGfxIdleMs, 0,
+           "ms of GPU queue inactivity before dropping SoftMax GFXCLK");
 static volatile UInt32 gSysctlUp;
 
 // psp_gfx_rb_frame (64 B) — the ring entry the PSP reads. Only 5 fields are set; the rest stay zero
@@ -211,9 +375,15 @@ private:
     bool vmFaulted{false};
     void ringPut(GpuQueue &q, uint32_t idx, uint32_t value);
     thread_call_t hangCall{nullptr};
+    thread_call_t gfxBoostCall{nullptr};
     volatile bool hangStop{false};
+    volatile uint64_t lastSubmitAbs{0};
+    volatile SInt32 gfxClockIdle{0};
     static void hangTick(thread_call_param_t self, thread_call_param_t);
+    static void gfxBoostTick(thread_call_param_t self, thread_call_param_t);
     void hangCheck();
+    void gfxClockCheck();
+    void enableGfxClockGating();
     void reapClients();
     IOAccelPhxNativeClient *retiringClients{nullptr};
     void killWaves(uint32_t vmid, bool all);
@@ -379,11 +549,17 @@ bool PhxBringup::start(IOService *provider) {
     setProperty("phx-fb-aper-len", fbAperLen, 64);
     IOLog("PhxBringup: service up (mmio %s, bar0 %s %llu MiB, debug %d)\n", mmio ? "mapped" : "unmapped",
           fbAper ? "mapped" : "unmapped", (unsigned long long)(fbAperLen >> 20), debug);
+    gfxBoostCall = thread_call_allocate(gfxBoostTick, this);
     hangCall = thread_call_allocate(hangTick, this);
     if (hangCall) {
         uint64_t d;
         clock_interval_to_deadline(500, kMillisecondScale, &d);
         thread_call_enter_delayed(hangCall, d);
+    }
+    {
+        int nocppc = 0;
+        if (!PE_parse_boot_argn("-phxnocppc", &nocppc, sizeof(nocppc)))
+            phxCppcApplyAll(static_cast<uint32_t>(gCppcEpp));
     }
     registerService();
     return true;
@@ -425,17 +601,28 @@ void PhxBringup::stop(IOService *provider) {
     const bool quarantine = gq[0].ready || gq[1].ready || sysBuf;
     if (quarantine)
         retain(); // DMA cannot be proven stopped: keep service, maps, locks and page tables alive until reboot.
+    hangStop = true;   // a tick running now does not arm the next one
     if (hangCall) {
-        hangStop = true;   // a tick running now does not arm the next one
         thread_call_cancel_wait(hangCall);
         thread_call_free(hangCall);
         hangCall = nullptr;
+    }
+    if (gfxBoostCall) {
+        thread_call_cancel_wait(gfxBoostCall);
+        thread_call_free(gfxBoostCall);
+        gfxBoostCall = nullptr;
     }
     if (gSysctlUp) {
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush);
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_unregister_oid(&sysctl__debug_phx_hang_ms);
         sysctl_unregister_oid(&sysctl__debug_phx_hang_kills);
+        sysctl_unregister_oid(&sysctl__debug_phx_cppc_des);
+        sysctl_unregister_oid(&sysctl__debug_phx_cppc_min);
+        sysctl_unregister_oid(&sysctl__debug_phx_cppc_epp);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_cg);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_idle_mhz);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_idle_ms);
         gSysctlUp = 0;
     }
     if (quarantine) {
@@ -850,6 +1037,9 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     IOLockUnlock(gpuLock);
     IOLog("PhxBringup: adopted %s queue ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n",
           qi ? "gfx" : "compute", ringOff, ringDw, wptr, dbByte);
+    if (qi == 1 && gGfxCg)
+        enableGfxClockGating();
+    __atomic_store_n(&lastSubmitAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
 
@@ -1035,8 +1225,86 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     __asm__ __volatile__("mfence" ::: "memory");
     *reinterpret_cast<volatile uint64_t *>(doorbellMap->getVirtualAddress() + q.dbByte) = q.wptr;
     IOLockUnlock(gpuLock);
+    __atomic_store_n(&lastSubmitAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gfxClockIdle, __ATOMIC_ACQUIRE) && gfxBoostCall && !hangStop) {
+        if (__atomic_exchange_n(&gfxClockIdle, 0, __ATOMIC_ACQ_REL) == 1)
+            thread_call_enter(gfxBoostCall);
+    }
     *seqOut = seq;
     return kIOReturnSuccess;
+}
+
+// GC 11.0.1 hardware clock gating (MGCG/CGCG/CGLS/FGCG/REPEATER_FGCG + CP idle signals) and CGPG (without GFXOFF,
+// since VMID flush/program access GC registers directly). Matches Linux gfx_v11_0.c for IP_VERSION(11, 0, 1).
+void PhxBringup::enableGfxClockGating() {
+    if (!mmio)
+        return;
+    wreg(kRegRlcSafeMode, 0x3u);
+    for (int i = 0; i < 1000 && (rreg(kRegRlcSafeMode) & 1u); i++)
+        IODelay(1);
+    const uint32_t mgcg = rreg(kRegRlcCgttMgcgOverride) & ~0x33eu;
+    wreg(kRegRlcCgttMgcgOverride, mgcg);
+    wreg(kRegRlcCgcgCglsCtrl, 0x0000363fu);
+    wreg(kRegCpRbWptrPollCntl, 0x00900100u);
+    wreg(kRegCpIntCntl, rreg(kRegCpIntCntl) | 0x001c0000u);
+    wreg(kRegCpIntCntlRing0, rreg(kRegCpIntCntlRing0) | 0x003c0000u);
+    wreg(kRegSdma0RlcCgcgCtrl, rreg(kRegSdma0RlcCgcgCtrl) | 0x00000002u);
+    const uint32_t pg = rreg(kRegRlcPgCntl) | 0x00000001u;
+    wreg(kRegRlcPgCntl, pg);
+    wreg(kRegRlcPgDelay3, 0x00001388u);
+    wreg(kRegRlcSafeMode, 0x1u);
+    IOLog("PhxBringup: enabled GC 11.0.1 clock/power gating (mgcg=0x%x cgcg=0x%x pg=0x%x)\n",
+          mgcg, rreg(kRegRlcCgcgCglsCtrl), pg);
+}
+
+void PhxBringup::gfxBoostTick(thread_call_param_t self, thread_call_param_t) {
+    PhxBringup *me = static_cast<PhxBringup *>(self);
+    if (me->isStopped() || me->isSleeping || !me->mmio || !me->smuLock)
+        return;
+    uint32_t resp = 0, after = 0;
+    me->smuMessage(PHX_PPSMC_SetSoftMaxGfxClk, 0xFFFFu, &resp, &after);
+}
+
+void PhxBringup::gfxClockCheck() {
+    if (!gpuReady() || !mmio || !smuLock || !gpuLock || isSleeping || isStopped())
+        return;
+    const int idleMhz = gGfxIdleMhz;
+    if (idleMhz <= 0) {
+        if (__atomic_exchange_n(&gfxClockIdle, 0, __ATOMIC_ACQ_REL) == 1) {
+            uint32_t resp = 0, after = 0;
+            smuMessage(PHX_PPSMC_SetSoftMaxGfxClk, 0xFFFFu, &resp, &after);
+        }
+        return;
+    }
+    if (__atomic_load_n(&gfxClockIdle, __ATOMIC_ACQUIRE))
+        return;
+    bool busy = false;
+    IOLockLock(gpuLock);
+    for (const GpuQueue &q : gq) {
+        if (q.ready && q.head != q.tail && queueFence(q) < q.fseq[(q.tail - 1) & 63]) {
+            busy = true;
+            break;
+        }
+    }
+    const uint64_t snapSubmit = __atomic_load_n(&lastSubmitAbs, __ATOMIC_ACQUIRE);
+    IOLockUnlock(gpuLock);
+    if (busy || !snapSubmit)
+        return;
+    const int waitMs = gGfxIdleMs < 100 ? 100 : gGfxIdleMs;
+    uint64_t thresh = 0;
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(waitMs) * 1000000ull, &thresh);
+    const uint64_t now = mach_absolute_time();
+    if (now < snapSubmit || (now - snapSubmit) < thresh)
+        return;
+    uint32_t resp = 0, after = 0;
+    smuMessage(PHX_PPSMC_SetSoftMaxGfxClk, static_cast<uint32_t>(idleMhz), &resp, &after);
+    if (resp == 1) {
+        __atomic_store_n(&gfxClockIdle, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&lastSubmitAbs, __ATOMIC_ACQUIRE) != snapSubmit) {
+            if (__atomic_exchange_n(&gfxClockIdle, 0, __ATOMIC_ACQ_REL) == 1)
+                smuMessage(PHX_PPSMC_SetSoftMaxGfxClk, 0xFFFFu, &resp, &after);
+        }
+    }
 }
 
 // Every 500 ms: a queue with unfinished work whose fence has not moved for debug.phx_hang_ms has the waves of its oldest
@@ -1044,6 +1312,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
 void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
     PhxBringup *me = static_cast<PhxBringup *>(self);
     me->hangCheck();
+    me->gfxClockCheck();
     me->reapClients();
     if (me->hangStop)
         return;
@@ -1428,6 +1697,12 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_register_oid(&sysctl__debug_phx_hang_ms);
         sysctl_register_oid(&sysctl__debug_phx_hang_kills);
+        sysctl_register_oid(&sysctl__debug_phx_cppc_epp);
+        sysctl_register_oid(&sysctl__debug_phx_cppc_min);
+        sysctl_register_oid(&sysctl__debug_phx_cppc_des);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_cg);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_idle_mhz);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_idle_ms);
     }
     if (type != PHXN_UC_TYPE)
         return kIOReturnBadArgument;
