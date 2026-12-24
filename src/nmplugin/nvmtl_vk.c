@@ -1836,7 +1836,7 @@ static void nvmtl_imgmem_limits(uint32_t *maxN, uint64_t *capBytes, size_t *maxO
     static int ws = -1;
     if (ws < 0) { const char *n = getprogname(); ws = (n && !strcmp(n, "WindowServer")) ? 1 : 0; }
     *maxN = ws ? 64u : 16u;
-    *capBytes = ws ? (128ull << 20) : (32ull << 20);
+    *capBytes = ws ? (48ull << 20) : (24ull << 20);
     *maxOne = ws ? (16ull << 20) : (8ull << 20);
 }
 static size_t nvmtl_imgmem_bucket(size_t sz, size_t maxOne) {
@@ -2487,7 +2487,12 @@ static int nvmtl_desc_pool_open(void)
     VkMutableDescriptorTypeCreateInfoEXT pmi = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, 5, plists };
     if (g_mutable_layout) { sizes[2].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; pci.pNext = &pmi; }
     if (g_mutable_stex) sizes[4].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; else plists[4] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
-    VKCK(pvkCreateDescriptorPool(g_dev, &pci, NULL, &g_descPools[g_ndescPools]), "vkCreateDescriptorPool");
+    VkResult dpr = pvkCreateDescriptorPool(g_dev, &pci, NULL, &g_descPools[g_ndescPools]);
+    if (dpr == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        nvmtl_vk_imgmem_drain();
+        dpr = pvkCreateDescriptorPool(g_dev, &pci, NULL, &g_descPools[g_ndescPools]);
+    }
+    VKCK(dpr, "vkCreateDescriptorPool");
     g_ndescPools++;
     if (g_ndescPools > 1)
         nvlog("vk: descriptor pool %u opened (%u sets) — the open ones were full", g_ndescPools, sets);
