@@ -101,7 +101,7 @@ private:
     uint64_t fAliasFbPhys = 0, fAliasBarOff = 0, fAliasBarLen = 0, fPrimaryMcBase = 0;
     uint32_t fFrontBuf = 0;
     bool fDbTried = false;
-    static constexpr uint64_t kDbStride = 0x02000000ull; // 32 MiB back-buffer offset in 256 MiB BAR0
+    static constexpr uint64_t kDbBackOff = 0x0C000000ull; // 192 MiB: above mesboot rings (36..38 MiB), fwbuf (64..80 MiB), PSP TMR (128..192 MiB), below HW cursor (255 MiB)
     IOMemoryMap *fMmio = nullptr;      // BAR5, for the backlight PWM
     IOService *fBacklight = nullptr;   // the brightness parameter handler, named "backlight"
     unsigned fAliasTries = 0;
@@ -649,7 +649,7 @@ public:
     }
     void flipScanoutBuf(uint32_t idx) {
         if (!fMmio || !fPrimaryMcBase) return;
-        const uint64_t mc = fPrimaryMcBase + (idx ? kDbStride : 0ull);
+        const uint64_t mc = fPrimaryMcBase + (idx ? kDbBackOff : 0ull);
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
         r[0x34c0 + 0x060b] = (uint32_t)(mc >> 32);
         r[0x34c0 + 0x060a] = (uint32_t)mc;
@@ -667,11 +667,11 @@ public:
         int nodb = 0;
         if (PE_parse_boot_argn("-phxnodoublebuf", &nodb, sizeof(nodb))) { gDoubleBuf = 0; return nullptr; }
         const uint64_t bytes = (uint64_t)fRowBytes * fHeight;
-        if (!fAliasFbPhys || fAliasBarLen < fAliasBarOff + 2 * kDbStride || bytes > kDbStride) return nullptr;
+        if (!fAliasFbPhys || !bytes || fAliasBarLen < (1ull << 20) || fAliasBarOff + kDbBackOff + bytes > fAliasBarLen - (1ull << 20)) return nullptr;
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
         const uint64_t mc = ((uint64_t)r[0x34c0 + 0x060b] << 32) | (uint64_t)r[0x34c0 + 0x060a];
         if (!mc) return nullptr;
-        if (IODeviceMemory *dm = IODeviceMemory::withRange(fAliasFbPhys + fAliasBarOff + kDbStride, bytes)) {
+        if (IODeviceMemory *dm = IODeviceMemory::withRange(fAliasFbPhys + fAliasBarOff + kDbBackOff, bytes)) {
             fBackAliasMap = dm->map(kIOMapWriteCombineCache);
             dm->release();
         }
@@ -679,8 +679,8 @@ public:
             fPrimaryMcBase = mc;
             fFrontBuf = 0;
             PFBLOG("doublebuf: DCN 3.1.4 BAR0 back scanout ready at +0x%llx (MC 0x%llx / 0x%llx, %llu MiB)",
-                   (unsigned long long)kDbStride, (unsigned long long)fPrimaryMcBase,
-                   (unsigned long long)(fPrimaryMcBase + kDbStride), (unsigned long long)(bytes >> 20));
+                   (unsigned long long)kDbBackOff, (unsigned long long)fPrimaryMcBase,
+                   (unsigned long long)(fPrimaryMcBase + kDbBackOff), (unsigned long long)(bytes >> 20));
         }
         return fBackAliasMap;
     }
@@ -693,7 +693,7 @@ public:
             if (!backMap || !fAliasMap) return kIOReturnUnsupported;
             const uint32_t back = fFrontBuf ^ 1u;
             r->kva = (void *)(back ? backMap : fAliasMap)->getVirtualAddress();
-            r->phys = fBase + (back ? kDbStride : 0ull);
+            r->phys = fBase + (back ? kDbBackOff : 0ull);
             r->actualSize = round_page_64((uint64_t)fRowBytes * fHeight);
             r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
             r->allocationCookie = back;
