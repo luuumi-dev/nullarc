@@ -1132,9 +1132,7 @@ unsigned long long nvmtl_tex_objs_live(void) {
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 typedef struct { nvk_image img; uint32_t key[9]; } nvmtl_privtex_ent;
-enum { NVMTL_PRIVTEX_MAX = 32 };
-static const uint64_t NVMTL_PRIVTEX_CAP = 96ull << 20;
-static const uint64_t NVMTL_PRIVTEX_MAX_ONE = 24ull << 20;
+enum { NVMTL_PRIVTEX_MAX = 24 };
 static os_unfair_lock gPrivTexLock = OS_UNFAIR_LOCK_INIT;
 static nvmtl_privtex_ent gPrivTex[NVMTL_PRIVTEX_MAX];
 static uint32_t gPrivTexN = 0;
@@ -1143,6 +1141,13 @@ static int nvmtl_privtex_enabled(void) {
     static int on = -1;
     if (on < 0) on = getenv("NVMTL_NO_PRIVTEX_POOL") ? 0 : 1;
     return on;
+}
+static void nvmtl_privtex_limits(uint32_t *maxN, uint64_t *capBytes, uint64_t *maxOne) {
+    static int ws = -1;
+    if (ws < 0) { const char *n = getprogname(); ws = (n && !strcmp(n, "WindowServer")) ? 1 : 0; }
+    *maxN = ws ? 24u : 8u;
+    *capBytes = ws ? (64ull << 20) : (16ull << 20);
+    *maxOne = ws ? (24ull << 20) : (12ull << 20);
 }
 static BOOL nvmtl_privtex_take(const uint32_t key[9], nvk_image *out) {
     if (!nvmtl_privtex_enabled()) return NO;
@@ -1161,18 +1166,20 @@ static BOOL nvmtl_privtex_take(const uint32_t key[9], nvk_image *out) {
     return NO;
 }
 static void nvmtl_privtex_park(nvk_image *img, const uint32_t key[9]) {
-    if (!nvmtl_privtex_enabled() || !img || !img->img || !img->alloc || img->alloc > NVMTL_PRIVTEX_MAX_ONE ||
+    uint32_t maxN = 0; uint64_t capBytes = 0, maxOne = 0;
+    nvmtl_privtex_limits(&maxN, &capBytes, &maxOne);
+    if (!nvmtl_privtex_enabled() || !img || !img->img || !img->alloc || img->alloc > maxOne ||
         img->placed || img->sysmem || img->vpair) return;
     nvk_image evict[NVMTL_PRIVTEX_MAX];
     uint32_t nev = 0;
     os_unfair_lock_lock(&gPrivTexLock);
-    while (gPrivTexN > 0 && (gPrivTexN >= NVMTL_PRIVTEX_MAX || gPrivTexBytes + img->alloc > NVMTL_PRIVTEX_CAP)) {
+    while (gPrivTexN > 0 && (gPrivTexN >= maxN || gPrivTexBytes + img->alloc > capBytes)) {
         evict[nev++] = gPrivTex[0].img;
         if (gPrivTexBytes >= gPrivTex[0].img.alloc) gPrivTexBytes -= gPrivTex[0].img.alloc; else gPrivTexBytes = 0;
         gPrivTexN--;
         if (gPrivTexN) memmove(&gPrivTex[0], &gPrivTex[1], gPrivTexN * sizeof gPrivTex[0]);
     }
-    if (gPrivTexN < NVMTL_PRIVTEX_MAX && gPrivTexBytes + img->alloc <= NVMTL_PRIVTEX_CAP) {
+    if (gPrivTexN < maxN && gPrivTexBytes + img->alloc <= capBytes) {
         gPrivTex[gPrivTexN].img = *img;
         memcpy(gPrivTex[gPrivTexN].key, key, sizeof gPrivTex[0].key);
         gPrivTexBytes += img->alloc;

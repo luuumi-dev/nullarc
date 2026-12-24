@@ -555,8 +555,9 @@ static void nvmtl_filelib_store(NSString *fp, const struct stat *s0, NSData *cke
     e->_st = *s0; e->_ckey = ckey; e->_raw = raw; e->_fns = fns; e->_stages = stages; e->_airs = airs; e->_externs = externs;
     os_unfair_lock_lock(&gFileLibLock);
     if (!gFileLibCache) { gFileLibCache = [NSMutableDictionary new]; gFileLibOrder = [NSMutableArray new]; }
+    const NSUInteger flCap = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 16 : 8;
     if (!gFileLibCache[fp]) {
-        if (gFileLibOrder.count >= 32) { [gFileLibCache removeObjectForKey:gFileLibOrder.firstObject]; [gFileLibOrder removeObjectAtIndex:0]; }
+        while (gFileLibOrder.count >= flCap) { [gFileLibCache removeObjectForKey:gFileLibOrder.firstObject]; [gFileLibOrder removeObjectAtIndex:0]; }
         [gFileLibOrder addObject:[fp copy]];
     }
     gFileLibCache[fp] = e;
@@ -904,7 +905,7 @@ static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
     } else {
         const uint32_t tw = (uint32_t)d.width, th = (uint32_t)d.height, tmips = (uint32_t)d.mipmapLevelCount;
         const uint32_t ttype = (uint32_t)d.textureType, tlayers = nvmtl_vk_layers_for_desc(ttype, (uint32_t)d.arrayLength, (uint32_t)d.depth);
-        const BOOL canPool = (d.storageMode == MTLStorageModePrivate && !t->_drawable && !t->_fbo);
+        const BOOL canPool = ((d.storageMode == MTLStorageModePrivate || d.storageMode == MTLStorageModeShared || d.storageMode == MTLStorageModeManaged) && !t->_drawable && !t->_fbo);
         const uint32_t pkey[9] = { tw, th, vkf, bpp, (uint32_t)a8, tmips, (uint32_t)wantStex, ttype, tlayers };
         BOOL pooled = canPool && nvmtl_privtex_take(pkey, &t->_i);
         if (!pooled) {
