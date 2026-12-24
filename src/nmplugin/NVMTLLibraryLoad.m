@@ -1534,28 +1534,92 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
     }
 }
 
+static NSDictionary<NSString *, NSNumber *> *nvmtl_air_max_tg_map(NSString *ll)
+{
+    static const void *kAirMaxTgMapKey = &kAirMaxTgMapKey;
+    const BOOL imm = ([ll copy] == ll);
+    if (imm) {
+        NSDictionary *cached = objc_getAssociatedObject(ll, kAirMaxTgMapKey);
+        if (cached) return cached;
+    }
+    NSMutableDictionary<NSString *, NSNumber *> *map = nil;
+    static const char kTag[] = " = !{!\"air.max_work_group_size\", i32 ";
+    const size_t kTagLen = sizeof(kTag) - 1;
+    const char *cstr = CFStringGetCStringPtr((__bridge CFStringRef)ll, kCFStringEncodingUTF8);
+    size_t n = cstr ? (size_t)ll.length : 0;
+    if (!cstr) { cstr = ll.UTF8String; if (cstr) n = strlen(cstr); }
+    if (cstr) {
+        const char *cur = cstr, *end = cstr + n;
+        while (cur < end) {
+            const char *hit = (const char *)memmem(cur, (size_t)(end - cur), kTag, kTagLen);
+            if (!hit) break;
+            const char *ls = hit;
+            while (ls > cstr && ls[-1] != '\n') ls--;
+            if (ls > cstr && ls < hit && *ls == '!') {
+                NSString *nodeId = [[NSString alloc] initWithBytes:ls length:(NSUInteger)(hit - ls) encoding:NSASCIIStringEncoding];
+                if (nodeId) {
+                    if (!map) map = [NSMutableDictionary new];
+                    if (!map[nodeId]) {
+                        long v = strtol(hit + kTagLen, NULL, 10);
+                        map[nodeId] = @((NSUInteger)(v > 0 ? v : 0));
+                    }
+                }
+            }
+            const char *nl = (const char *)memchr(hit + kTagLen, '\n', (size_t)(end - (hit + kTagLen)));
+            cur = nl ? nl + 1 : end;
+        }
+    } else {
+        NSString *tag = @" = !{!\"air.max_work_group_size\", i32 ";
+        NSRange sr = NSMakeRange(0, ll.length);
+        while (sr.length > 0) {
+            NSRange hit = [ll rangeOfString:tag options:NSLiteralSearch range:sr];
+            if (hit.location == NSNotFound) break;
+            NSRange ln = [ll lineRangeForRange:hit];
+            sr = NSMakeRange(NSMaxRange(ln), ll.length - NSMaxRange(ln));
+            if (ln.location > 0 && ln.location < hit.location && [ll characterAtIndex:ln.location] == '!') {
+                NSString *nodeId = [ll substringWithRange:NSMakeRange(ln.location, hit.location - ln.location)];
+                if (!map) map = [NSMutableDictionary new];
+                if (!map[nodeId]) {
+                    NSUInteger val = (NSUInteger)MAX(0, [[ll substringWithRange:NSMakeRange(NSMaxRange(hit), MIN((NSUInteger)12, ll.length - NSMaxRange(hit)))] integerValue]);
+                    map[nodeId] = @(val);
+                }
+            }
+        }
+    }
+    NSDictionary<NSString *, NSNumber *> *res = map ? [map copy] : @{};
+    if (imm) objc_setAssociatedObject(ll, kAirMaxTgMapKey, res, OBJC_ASSOCIATION_RETAIN);
+    return res;
+}
+
 NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn)
 {
     NSString *ll = fn ? fn->_air : nil, *fname = fn ? fn->_fname : nil;
     if (!ll.length || !fname.length) return 0;
-    for (NSString *needle in @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]])
-    for (NSRange r = NSMakeRange(0, ll.length);;) {
-        NSRange m = [ll rangeOfString:needle options:NSLiteralSearch range:r];
-        if (m.location == NSNotFound) break;
-        NSRange ln = [ll lineRangeForRange:m];
-        r = NSMakeRange(NSMaxRange(ln), ll.length - NSMaxRange(ln));
-        if ([ll characterAtIndex:ln.location] != '!' || [ll rangeOfString:@" = !{" options:NSLiteralSearch range:ln].location == NSNotFound) continue;
-        NSString *tail = [ll substringWithRange:NSMakeRange(NSMaxRange(m), NSMaxRange(ln) - NSMaxRange(m))];
-        NSArray *refs = [[tail stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"}\r\n "]] componentsSeparatedByString:@", "];
-        for (NSUInteger k = 2; k < refs.count; k++) {
-            NSString *want = [NSString stringWithFormat:@"\n%@ = !{!\"air.max_work_group_size\", i32 ", refs[k]];
-            NSRange a = [ll rangeOfString:want options:NSLiteralSearch];
-            if (a.location != NSNotFound)
-                return (NSUInteger)MAX(0, [[ll substringWithRange:NSMakeRange(NSMaxRange(a), MIN((NSUInteger)12, ll.length - NSMaxRange(a)))] integerValue]);
+    NSDictionary<NSString *, NSNumber *> *tgMap = nvmtl_air_max_tg_map(ll);
+    if (!tgMap.count) return 0;
+    static const void *kFnMaxTgKey = &kFnMaxTgKey;
+    NSNumber *fnCached = objc_getAssociatedObject(fn, kFnMaxTgKey);
+    if (fnCached) return fnCached.unsignedIntegerValue;
+    NSUInteger found = 0;
+    for (NSString *needle in @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]]) {
+        for (NSRange r = NSMakeRange(0, ll.length);;) {
+            NSRange m = [ll rangeOfString:needle options:NSLiteralSearch range:r];
+            if (m.location == NSNotFound) break;
+            NSRange ln = [ll lineRangeForRange:m];
+            r = NSMakeRange(NSMaxRange(ln), ll.length - NSMaxRange(ln));
+            if ([ll characterAtIndex:ln.location] != '!' || [ll rangeOfString:@" = !{" options:NSLiteralSearch range:ln].location == NSNotFound) continue;
+            NSString *tail = [ll substringWithRange:NSMakeRange(NSMaxRange(m), NSMaxRange(ln) - NSMaxRange(m))];
+            NSArray *refs = [[tail stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"}\r\n "]] componentsSeparatedByString:@", "];
+            for (NSUInteger k = 2; k < refs.count; k++) {
+                NSNumber *v = tgMap[refs[k]];
+                if (v) { found = v.unsignedIntegerValue; goto done; }
+            }
+            goto done;
         }
-        return 0;
     }
-    return 0;
+done:
+    objc_setAssociatedObject(fn, kFnMaxTgKey, @(found), OBJC_ASSOCIATION_RETAIN);
+    return found;
 }
 
 NSArray<NSDictionary *> *nvmtl_argbuf_fields(NVMTLFunction *function, NSUInteger ownerBufferIndex)
@@ -1792,10 +1856,35 @@ NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32
     if (!fn->_air && !states.count) return fn->_spirv;   // already a specialised variant (no AIR kept): nothing more to apply
     if (!fn->_air || !nvmtl_xlate_ready() || !xlate_sampler) { if(err)*err=@"sampler specialization has no AIR or translator";return nil; }
     NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"samplers":states ?: @{},@"constants":fn->_fc ?: @{},@"a8_targets":@(a8)} options:NSJSONWritingSortedKeys error:NULL];
+    NSString *path = nil;
+    if (!getenv("NVMTL_SPVCACHE_OFF")) {
+        NSDictionary *cacheCfg = @{@"stage": fn->_stage ?: @"", @"entry": fn->_fname ?: @"",
+                                   @"samplers": states ?: @{}, @"constants": fn->_fc ?: @{}, @"a8_targets": @(a8)};
+        NSData *cacheJson = [NSJSONSerialization dataWithJSONObject:cacheCfg options:NSJSONWritingSortedKeys error:NULL];
+        NVMTLAirDigest *airDigest = nvmtl_air_state(fn->_air);
+        path = (cacheJson && airDigest) ? nvmtl_spvcache_path_air(airDigest, cacheJson, @"samp1") : nil;
+        if (path) {
+            NSData *mem = [nvmtl_memo() objectForKey:path];
+            if (mem) { nvmtl_cache_touch(path.fileSystemRepresentation); return mem; }
+            NSData *hit = [NSData dataWithContentsOfFile:path];
+            if (nvmtl_is_spirv(hit)) {
+                [nvmtl_memo() setObject:hit forKey:path cost:hit.length];
+                nvmtl_cache_touch(path.fileSystemRepresentation);
+                nvlog("sampler cache: hit %s", fn->_fname.UTF8String ?: "?");
+                return hit;
+            }
+        }
+    }
     NSString *s=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
     uint8_t *out=NULL;size_t len=0;char e[1024]={0};
     if(xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e)) {if(err)*err=@(e);return nil;}
-    NSData *data=[NSData dataWithBytes:out length:len];xlate_free(out,len);return data;
+    NSData *data=[NSData dataWithBytes:out length:len];xlate_free(out,len);
+    if (path && nvmtl_is_spirv(data)) {
+        [nvmtl_memo() setObject:data forKey:path cost:data.length];
+        BOOL stored = [data writeToFile:path atomically:YES];
+        nvlog("sampler cache: miss %s stored=%d", fn->_fname.UTF8String ?: "?", stored);
+    }
+    return data;
 }
 
 #pragma mark - batch 32: visible-function linking
