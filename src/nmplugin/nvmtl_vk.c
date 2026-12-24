@@ -6488,8 +6488,8 @@ static int nvmtl_async_tex_upload(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("NVMTL_ASYNC_TEX_UPLOAD");
-        on = e && e[0] == '1';
-        nvlog("vk: async texture upload %s (NVMTL_ASYNC_TEX_UPLOAD)", on ? "ON" : "OFF (default)");
+        on = !(e && e[0] == '0');
+        nvlog("vk: async texture upload %s (NVMTL_ASYNC_TEX_UPLOAD)", on ? "ON (default, <=4 MiB)" : "OFF");
     }
     return on;
 }
@@ -6545,7 +6545,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     // can be left in flight; sync keeps the shared per-thread staging buffer and waits (the default path).
     nvmtl_up_state upst = { img->up_token };
     uint64_t finish_first = 0;
-    const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload(), &finish_first);
+    const int want_async = nvmtl_async_tex_upload() && bytes <= (4u << 20);
+    const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, want_async, &finish_first);
     nvmtl_asyncup *au = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;

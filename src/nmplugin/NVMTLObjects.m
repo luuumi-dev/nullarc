@@ -909,6 +909,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (NSUInteger)length { return _b.size; }
 - (void)didModifyRange:(NSRange)r {
+    atomic_fetch_add_explicit(&_modGen, 1, memory_order_release);
     nvmtl_buf_settle(self);
     if (_shadow.map) {
         if (r.location >= _b.size) return;
@@ -1250,6 +1251,36 @@ static const uint8_t *nvmtl_buftex_bytes(NVMTLTexture *r) {
     const uint8_t *p = (const uint8_t *)[r->_backBuf contents];
     return p ? p + r->_backOff : NULL;
 }
+#if defined(__x86_64__)
+__attribute__((target("sse4.2")))
+static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
+    uint64_t h0 = 0x9e3779b97f4a7c15ull, h1 = 0xbf58476d1ce4e5b9ull;
+    uint64_t h2 = 0x94d049bb133111ebull, h3 = 0x517cc1b727220a95ull;
+    const size_t row = (size_t)r->_i.w * (r->_i.bpp ? r->_i.bpp : 4);
+    for (uint32_t y = 0; y < r->_i.h; y++) {
+        const uint8_t *q = p + (size_t)y * r->_backBPR;
+        size_t i = 0;
+        for (; i + 32 <= row; i += 32) {
+            uint64_t v0, v1, v2, v3;
+            memcpy(&v0, q + i, 8);      memcpy(&v1, q + i + 8, 8);
+            memcpy(&v2, q + i + 16, 8); memcpy(&v3, q + i + 24, 8);
+            h0 = __builtin_ia32_crc32di(h0, v0);
+            h1 = __builtin_ia32_crc32di(h1, v1);
+            h2 = __builtin_ia32_crc32di(h2, v2);
+            h3 = __builtin_ia32_crc32di(h3, v3);
+        }
+        for (; i + 8 <= row; i += 8) {
+            uint64_t v; memcpy(&v, q + i, 8);
+            h0 = __builtin_ia32_crc32di(h0, v);
+        }
+        for (; i < row; i++) h0 = (uint64_t)__builtin_ia32_crc32qi((uint32_t)h0, q[i]);
+    }
+    uint64_t h = __builtin_ia32_crc32di(h0, h1);
+    h = __builtin_ia32_crc32di(h, h2);
+    h = __builtin_ia32_crc32di(h, h3);
+    return h ^ (h1 << 32) ^ (h2 << 16) ^ (h3 << 48);
+}
+#else
 static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
     uint64_t h = 1469598103934665603ull;
     const size_t row = (size_t)r->_i.w * (r->_i.bpp ? r->_i.bpp : 4);
@@ -1260,17 +1291,23 @@ static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
     }
     return h;
 }
+#endif
 - (void)nvmtlSurfaceIn {
     NVMTLTexture *r = _parent ? _parent : self;
     if (r->_bufCopy) {   // refilled when the buffer's bytes differ from what the image last matched (no seed to compare)
         @synchronized (r) {
+        NVMTLBuffer *bb = r->_backBuf;
+        const BOOL isManaged = (bb && bb->_storage == MTLStorageModeManaged);
+        const uint64_t mg = isManaged ? atomic_load_explicit(&bb->_modGen, memory_order_acquire) : 0;
+        if (isManaged && r->_bufHashed && r->_bufModGen == mg) return;
         const uint8_t *p = nvmtl_buftex_bytes(r);
         const uint64_t h = p ? nvmtl_buftex_hash(r, p) : 0;
-        if (r->_bufHashed && (!p || h == r->_bufHash)) return;   // unchanged, or only the GPU can change it
+        if (r->_bufHashed && (!p || h == r->_bufHash)) { if (isManaged) r->_bufModGen = mg; return; }   // unchanged, or only the GPU can change it
         nvmtl_buffer_sync_in(r->_backBuf);   // a no-copy buffer whose pages were not imported is a copy: bring it up first
         if (nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_backBuf->_b, r->_backOff, r->_backBPR, 1))
             { static int said; if (said++ < 4) nvlog("buffer texture copy: refill FAILED (%ux%u at offset %lu, bytesPerRow %lu)", r->_i.w, r->_i.h, (unsigned long)r->_backOff, (unsigned long)r->_backBPR); return; }
         r->_bufHash = h; r->_bufHashed = YES;
+        if (isManaged) r->_bufModGen = mg;
         }
         return;
     }
@@ -2842,10 +2879,19 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         selected=[self nvmtlSamplerPipeline];
         if (!selected) return NO;
     }
-    if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
+    if (selected != _lastRetainedPS) {
+        if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];
+        [_cb->_resources addObject:selected];
+        _lastRetainedPS = selected;
+    }
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
+    if (!_ps->_fnsCached) {
+        _ps->_vertFn = (NVMTLFunction *)_ps->_descriptor.vertexFunction;
+        _ps->_fragFn = (NVMTLFunction *)_ps->_descriptor.fragmentFunction;
+        _ps->_fnsCached = YES;
+    }
+    if (_ps->_vertFn) nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _ps->_vertFn, _vbufAt, _vbufOff);
+    if (_ps->_fragFn) nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_fragFn, _fbufAt, _fbufOff);
     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
     return YES;
 }
