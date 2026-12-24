@@ -57,9 +57,17 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_hdmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
             NULL, 0, phxfb_hdmi_sysctl, "I",
             "1 = spawn PhxHDMIHead (external 1080p60 HDMI head), 0 = terminate it");
 
+static int gHwCursor = 1;
+static SInt64 gCursorSets, gCursorMoves;
+SYSCTL_INT(_debug, OID_AUTO, phxfb_hwcursor, CTLFLAG_RW | CTLFLAG_LOCKED, &gHwCursor, 0,
+           "1 = DCN 3.1.4 hardware cursor plane enabled, 0 = software cursor");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_cursor_sets, CTLFLAG_RD | CTLFLAG_LOCKED, &gCursorSets, "hardware cursor image updates");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_cursor_moves, CTLFLAG_RD | CTLFLAG_LOCKED, &gCursorMoves, "hardware cursor position/state updates");
+
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
-                                              &sysctl__debug_phxfb_hdmi };
+                                              &sysctl__debug_phxfb_hdmi,
+                                              &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_cursor_sets, &sysctl__debug_phxfb_cursor_moves };
 
 // The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
 // GPU driver through ATIF (AFN7), and the firmware leaves the PWM on at full duty (period 4000, 12 bits). It is set as
@@ -78,6 +86,14 @@ static inline uint64_t nextAllocCookie() {
     uint32_t c = (uint32_t)OSIncrementAtomic(&gAllocCookieSeq);
     return 0x5048580000000000ull | (c ? c : 1);
 }
+
+class PhxVramToken : public OSObject {
+    OSDeclareDefaultStructors(PhxVramToken)
+public:
+    uint64_t off = 0, len = 0;
+    bool init() override { return OSObject::init(); }
+};
+OSDefineMetaClassAndStructors(PhxVramToken, OSObject)
 
 class PhxAMDFB : public IOFramebuffer {
     OSDeclareDefaultStructors(PhxAMDFB)
@@ -125,12 +141,117 @@ private:
     // on display wake the panel kept the frame from before the display slept (2026-10-21). An allocation is a
     // sub-descriptor of the pool (its handle); past the pool each one is contiguous memory of its own, as before.
     static constexpr uint64_t kPoolTry[3] = { 512ull << 20, 256ull << 20, 128ull << 20 };
+    static constexpr uint64_t kVirtVramBase = 0x200000000000ull;
     IOBufferMemoryDescriptor *fPool = nullptr;
     IORangeAllocator *fPoolRange = nullptr;
+    IORangeAllocator *fVirtRange = nullptr;
     uint8_t *fPoolKva = nullptr;
     uint64_t fPoolPhys = 0, fPoolBytes = 0;
 
+    // DCN 3.1.4 hardware cursor (HUBP0 CURSOR0 + DPP0 CNVC_CUR0, segment 2 base 0x34c0).
+    // Decouples pointer presentation from WindowServer full-frame Metal compositing + scanout copy.
+    enum : uint32_t {
+        kCurHubpSet    = 0x34c0 + 0x065c,
+        kCurRefToPix   = 0x34c0 + 0x065d,
+        kCurHubpCtrl   = 0x34c0 + 0x0678,
+        kCurHubpAddrLo = 0x34c0 + 0x0679,
+        kCurHubpAddrHi = 0x34c0 + 0x067a,
+        kCurHubpSize   = 0x34c0 + 0x067b,
+        kCurHubpPos    = 0x34c0 + 0x067c,
+        kCurHubpHot    = 0x34c0 + 0x067d,
+        kCurHubpDstOff = 0x34c0 + 0x067f,
+        kCurDppCtrl    = 0x34c0 + 0x0cf1,
+        kCurScanAddrLo = 0x34c0 + 0x060a,
+        kCurScanAddrHi = 0x34c0 + 0x060b,
+    };
+    static constexpr uint32_t kCurMaxDim = 256;
+    static constexpr uint32_t kCurSlotBytes = kCurMaxDim * kCurMaxDim * 4u;
+    IOMemoryMap *fCurMap = nullptr;
+    uint8_t *fCurScratch = nullptr;
+    IOSimpleLock *fCurLock = nullptr;
+    uint64_t fCurMcBase = 0;
+    uint32_t fCurSlot = 0, fCurW = 0, fCurH = 0, fCurPitchCode = 0, fCurLpc = 3;
+    SInt32 fCurX = 0, fCurY = 0;
+    bool fCurValid = false, fCurVisible = false;
+
+    void cursorDisableLocked() {
+        if (!fMmio) return;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        r[kCurHubpCtrl] = r[kCurHubpCtrl] & ~1u;
+        r[kCurDppCtrl] = r[kCurDppCtrl] & ~1u;
+        fCurVisible = false;
+    }
+
+    void cursorInit() {
+        char arg[8];
+        if (PE_parse_boot_argn("-phxnohwcursor", arg, sizeof arg)) {
+            gHwCursor = 0;
+            PFBLOG("cursor: disabled by -phxnohwcursor");
+            return;
+        }
+        if (!fPCI || !fMmio) return;
+        IODeviceMemory *bar0 = fPCI->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+        if (!bar0) return;
+        const uint64_t bar0Phys = bar0->getPhysicalAddress();
+        const uint64_t bar0Len = bar0->getLength();
+        if (bar0Len < (128ull << 20)) {
+            PFBLOG("cursor: BAR0 too small (%llu MB), staying on software cursor", bar0Len >> 20);
+            return;
+        }
+        const uint64_t curBarOff = bar0Len - (1ull << 20);
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        const uint64_t scanMc = ((uint64_t)r[kCurScanAddrHi] << 32) | (uint64_t)r[kCurScanAddrLo];
+        const uint64_t scanBarOff = (fBase >= bar0Phys && fBase - bar0Phys < bar0Len) ? (fBase - bar0Phys) : 0;
+        if (!scanMc || scanMc < scanBarOff) {
+            PFBLOG("cursor: invalid HUBP0 scanout MC 0x%llx, staying on software cursor", scanMc);
+            return;
+        }
+        IODeviceMemory *sub = IODeviceMemory::withSubRange(bar0, curBarOff, kCurSlotBytes * 2u);
+        IOMemoryMap *m = sub ? sub->map(kIOMapWriteCombineCache) : nullptr;
+        OSSafeReleaseNULL(sub);
+        if (!m) { PFBLOG("cursor: failed to map BAR0+0x%llx WC", curBarOff); return; }
+        uint8_t *scratch = (uint8_t *)IOMalloc(kCurSlotBytes);
+        IOSimpleLock *lk = IOSimpleLockAlloc();
+        if (!scratch || !lk) {
+            if (scratch) IOFree(scratch, kCurSlotBytes);
+            if (lk) IOSimpleLockFree(lk);
+            m->release();
+            return;
+        }
+        bzero((void *)m->getVirtualAddress(), kCurSlotBytes * 2u);
+        __asm__ __volatile__("sfence" ::: "memory");
+        fCurMap = m;
+        fCurScratch = scratch;
+        fCurLock = lk;
+        fCurMcBase = (scanMc - scanBarOff) + curBarOff;
+        IOSimpleLockLock(fCurLock);
+        cursorDisableLocked();
+        IOSimpleLockUnlock(fCurLock);
+        PFBLOG("cursor: DCN 3.1.4 hardware cursor ready (BAR0+0x%llx, MC 0x%llx, 2x256 KiB)", curBarOff, fCurMcBase);
+    }
+
+    void cursorFree() {
+        if (fCurLock) {
+            IOSimpleLockLock(fCurLock);
+            cursorDisableLocked();
+            IOSimpleLockUnlock(fCurLock);
+            IOSimpleLockFree(fCurLock);
+            fCurLock = nullptr;
+        }
+        if (fCurScratch) { IOFree(fCurScratch, kCurSlotBytes); fCurScratch = nullptr; }
+        OSSafeReleaseNULL(fCurMap);
+        fCurMcBase = 0; fCurValid = false; fCurVisible = false;
+    }
+
     void poolInit() {
+        char arg[8];
+        if (!PE_parse_boot_argn("-phxfbpool", arg, sizeof arg)) {
+            fVirtRange = IORangeAllocator::withRange(kVramCap, PAGE_SIZE, 0, IORangeAllocator::kLocking);
+            if (fVirtRange) {
+                PFBLOG("VRAM pool: virtual range (%llu MB cap, 0 MB wired RAM; -phxfbpool for legacy wired pool)", kVramCap >> 20);
+                return;
+            }
+        }
         for (uint64_t bytes : kPoolTry) {
             IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
                 kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x0000FFFFFFFFF000ull);
@@ -146,6 +267,7 @@ private:
         PFBLOG("VRAM pool: no contiguous run of %llu MB or less, every allocation on its own", kPoolTry[2] >> 20);
     }
     void poolFree() {
+        OSSafeReleaseNULL(fVirtRange);
         OSSafeReleaseNULL(fPoolRange);
         if (fPool) { fPool->complete(); OSSafeReleaseNULL(fPool); }
         fPoolKva = nullptr; fPoolPhys = fPoolBytes = 0;
@@ -170,6 +292,26 @@ private:
             if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes refused, %lld already out (cap %llu)", bytes, fVramBytes, kVramCap);
             return kIOReturnNoMemory;
         }
+        if (fVirtRange) {
+            IORangeScalar off = 0;
+            if (!fVirtRange->allocate(bytes, &off, PAGE_SIZE)) {
+                OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
+                return kIOReturnNoMemory;
+            }
+            PhxVramToken *tok = new PhxVramToken;
+            if (!tok || !tok->init()) {
+                OSSafeReleaseNULL(tok);
+                fVirtRange->deallocate(off, bytes);
+                OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
+                return kIOReturnNoMemory;
+            }
+            tok->off = off; tok->len = bytes;
+            r->handle = tok; r->kva = nullptr; r->actualSize = bytes; r->allocationCookie = nextAllocCookie();
+            r->phys = kVirtVramBase + off;
+            r->mappedTotal = (uint64_t)fVramBytes;
+            if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes virtual at 0x%llx (%lld out)", bytes, r->phys, fVramBytes);
+            return kIOReturnSuccess;
+        }
         if (poolAlloc(r, bytes)) {
             r->mappedTotal = (uint64_t)fVramBytes;
             if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes at phys 0x%llx from the pool (%lld out)", bytes, r->phys, fVramBytes);
@@ -192,6 +334,13 @@ private:
     }
     IOReturn vramFree(NVRMVramRequest *r) {
         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+        if (PhxVramToken *tok = OSDynamicCast(PhxVramToken, (OSObject *)r->handle)) {
+            if (!fVirtRange) return kIOReturnBadArgument;
+            OSAddAtomic64(-(SInt64)tok->len, &fVramBytes);
+            fVirtRange->deallocate(tok->off, tok->len);
+            tok->release();
+            return kIOReturnSuccess;
+        }
         if (IOSubMemoryDescriptor *s = OSDynamicCast(IOSubMemoryDescriptor, (OSObject *)r->handle)) {
             const uint64_t off = (uint64_t)((uint8_t *)r->kva - fPoolKva), len = s->getLength();
             if (!fPoolRange || (uint8_t *)r->kva < fPoolKva || off + len > fPoolBytes) return kIOReturnBadArgument;
@@ -352,6 +501,7 @@ public:
             backlightRead(&fBlSaved);
             if (!fBlSaved) fBlSaved = kBlMax;
             fBlDark = true;
+            if (fCurLock) { IOSimpleLockLock(fCurLock); cursorDisableLocked(); IOSimpleLockUnlock(fCurLock); }
             backlightWrite(0);
         } else {
             fBlDark = false;
@@ -532,7 +682,94 @@ public:
     }
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
+        if (attribute == kIOHardwareCursorAttribute) {
+            if (value) *value = (gHwCursor && fCurMap && fCurScratch && fCurMcBase) ? 1 : 0;
+            return kIOReturnSuccess;
+        }
         return IOFramebuffer::getAttribute(attribute, value);
+    }
+    IOReturn setCursorImage(void *cursorImage) override {
+        if (!gHwCursor || !fCurMap || !fCurScratch || !fCurMcBase || !fMmio || !fCurLock) {
+            if (fCurLock) { IOSimpleLockLock(fCurLock); cursorDisableLocked(); IOSimpleLockUnlock(fCurLock); }
+            return kIOReturnUnsupported;
+        }
+        IOHardwareCursorDescriptor desc;
+        bzero(&desc, sizeof desc);
+        desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
+        desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
+        desc.width = kCurMaxDim;
+        desc.height = kCurMaxDim;
+        desc.bitDepth = 32;
+        IOHardwareCursorInfo info;
+        bzero(&info, sizeof info);
+        info.majorVersion = kHardwareCursorInfoMajorVersion;
+        info.minorVersion = kHardwareCursorInfoMinorVersion;
+        info.hardwareCursorData = fCurScratch;
+        if (!convertCursorImage(cursorImage, &desc, &info) ||
+            !info.cursorWidth || !info.cursorHeight ||
+            info.cursorWidth > kCurMaxDim || info.cursorHeight > kCurMaxDim) {
+            IOSimpleLockLock(fCurLock);
+            cursorDisableLocked();
+            fCurValid = false;
+            IOSimpleLockUnlock(fCurLock);
+            return kIOReturnUnsupported;
+        }
+        const uint32_t w = info.cursorWidth, h = info.cursorHeight;
+        uint32_t hwPitch = 64, pitchCode = 0, lpc = 3;
+        if (w > 128) { hwPitch = 256; pitchCode = 2; lpc = 1; }
+        else if (w > 64) { hwPitch = 128; pitchCode = 1; lpc = 2; }
+
+        const uint32_t nextSlot = fCurSlot ^ 1u;
+        volatile uint32_t *dst = (volatile uint32_t *)((uint8_t *)fCurMap->getVirtualAddress() + (size_t)nextSlot * kCurSlotBytes);
+        const uint32_t *src = (const uint32_t *)fCurScratch;
+        for (uint32_t y = 0; y < h; y++) {
+            volatile uint32_t *drow = dst + (size_t)y * hwPitch;
+            const uint32_t *srow = src + (size_t)y * w;
+            for (uint32_t x = 0; x < w; x++) drow[x] = srow[x];
+            for (uint32_t x = w; x < hwPitch; x++) drow[x] = 0;
+        }
+        __asm__ __volatile__("sfence" ::: "memory");
+        (void)dst[0];
+
+        const uint64_t mc = fCurMcBase + (uint64_t)nextSlot * kCurSlotBytes;
+        IOSimpleLockLock(fCurLock);
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        r[kCurHubpSet]    = 0x00000300u;
+        r[kCurHubpAddrHi] = (uint32_t)(mc >> 32);
+        r[kCurHubpAddrLo] = (uint32_t)(mc & 0xFFFFFFFFu);
+        r[kCurHubpSize]   = ((w & 0x1FFu) << 16) | (h & 0x1FFu);
+        fCurSlot = nextSlot; fCurW = w; fCurH = h; fCurPitchCode = pitchCode; fCurLpc = lpc; fCurValid = true;
+        const bool en = fCurVisible && gHwCursor && !fBlDark;
+        r[kCurHubpCtrl] = (en ? 1u : 0u) | (2u << 8) | ((pitchCode & 3u) << 16) | ((lpc & 0x1Fu) << 24);
+        r[kCurDppCtrl]  = (r[kCurDppCtrl] & ~0x7Bu) | (en ? 1u : 0u) | (2u << 4);
+        IOSimpleLockUnlock(fCurLock);
+        OSAddAtomic64(1, &gCursorSets);
+        return kIOReturnSuccess;
+    }
+    IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
+        if (!fCurLock || !fMmio) return kIOReturnSuccess;
+        IOSimpleLockLock(fCurLock);
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        bool en = visible && gHwCursor && fCurValid && !fBlDark;
+        if (en && (x + (SInt32)fCurW <= 0 || x >= (SInt32)fWidth || y + (SInt32)fCurH <= 0 || y >= (SInt32)fHeight))
+            en = false;
+        if (en) {
+            const uint32_t hwX = (x >= 0) ? (uint32_t)x : 0u;
+            const uint32_t hotX = (x < 0) ? (uint32_t)(-x) : 0u;
+            const uint32_t hwY = (y >= 0) ? (uint32_t)y : 0u;
+            const uint32_t hotY = (y < 0) ? (uint32_t)(-y) : 0u;
+            const uint32_t refToPix = r[kCurRefToPix];
+            const uint32_t dstX = refToPix ? (uint32_t)(((uint64_t)hwX * refToPix) >> 19) : 0u;
+            r[kCurHubpPos]    = ((hwX & 0x3FFFu) << 16) | (hwY & 0x3FFFu);
+            r[kCurHubpHot]    = ((hotX & 0xFFu) << 16) | (hotY & 0xFFu);
+            r[kCurHubpDstOff] = dstX & 0x1FFFu;
+        }
+        r[kCurHubpCtrl] = (en ? 1u : 0u) | (2u << 8) | ((fCurPitchCode & 3u) << 16) | ((fCurLpc & 0x1Fu) << 24);
+        r[kCurDppCtrl]  = (r[kCurDppCtrl] & ~0x7Bu) | (en ? 1u : 0u) | (2u << 4);
+        fCurVisible = en; fCurX = x; fCurY = y;
+        IOSimpleLockUnlock(fCurLock);
+        OSAddAtomic64(1, &gCursorMoves);
+        return kIOReturnSuccess;
     }
     IOReturn setAttributeForConnection(IOIndex idx, IOSelect attribute, uintptr_t value) override {
         trace("conn", attribute, value);
@@ -1179,6 +1416,7 @@ bool PhxAMDFB::start(IOService *provider)
 
         fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
         poolInit();
+        cursorInit();
         setProperty("built-in", kOSBooleanTrue);
         setProperty("IOFBGammaWidth", 8ull, 32);
         setProperty("IOFBGammaCount", 256ull, 32);
@@ -1221,6 +1459,7 @@ void PhxAMDFB::stop(IOService *provider)
     if (fWakeGate) { if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fWakeGate); OSSafeReleaseNULL(fWakeGate); }
     OSSafeReleaseNULL(fAliasMap);
     OSSafeReleaseNULL(fVa);
+    cursorFree();
     poolFree();
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     gPhxFrameAbs = 0;
