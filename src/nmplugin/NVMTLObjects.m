@@ -1131,6 +1131,64 @@ unsigned long long nvmtl_tex_objs_live(void) {
     return made > gone ? made - gone : 0;
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
+typedef struct { nvk_image img; uint32_t key[9]; } nvmtl_privtex_ent;
+enum { NVMTL_PRIVTEX_MAX = 24 };
+static os_unfair_lock gPrivTexLock = OS_UNFAIR_LOCK_INIT;
+static nvmtl_privtex_ent gPrivTex[NVMTL_PRIVTEX_MAX];
+static uint32_t gPrivTexN = 0;
+static uint64_t gPrivTexBytes = 0;
+static int nvmtl_privtex_enabled(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("NVMTL_NO_PRIVTEX_POOL") ? 0 : 1;
+    return on;
+}
+static void nvmtl_privtex_limits(uint32_t *maxN, uint64_t *capBytes, uint64_t *maxOne) {
+    static int ws = -1;
+    if (ws < 0) { const char *n = getprogname(); ws = (n && !strcmp(n, "WindowServer")) ? 1 : 0; }
+    *maxN = ws ? 24u : 8u;
+    *capBytes = ws ? (64ull << 20) : (16ull << 20);
+    *maxOne = ws ? (24ull << 20) : (12ull << 20);
+}
+static BOOL nvmtl_privtex_take(const uint32_t key[9], nvk_image *out) {
+    if (!nvmtl_privtex_enabled()) return NO;
+    os_unfair_lock_lock(&gPrivTexLock);
+    for (int i = (int)gPrivTexN - 1; i >= 0; i--) {
+        if (memcmp(gPrivTex[i].key, key, sizeof gPrivTex[i].key) == 0) {
+            *out = gPrivTex[i].img;
+            if (gPrivTexBytes >= out->alloc) gPrivTexBytes -= out->alloc; else gPrivTexBytes = 0;
+            gPrivTexN--;
+            if ((uint32_t)i < gPrivTexN) memmove(&gPrivTex[i], &gPrivTex[i + 1], (gPrivTexN - (uint32_t)i) * sizeof gPrivTex[0]);
+            os_unfair_lock_unlock(&gPrivTexLock);
+            return YES;
+        }
+    }
+    os_unfair_lock_unlock(&gPrivTexLock);
+    return NO;
+}
+static void nvmtl_privtex_park(nvk_image *img, const uint32_t key[9]) {
+    uint32_t maxN = 0; uint64_t capBytes = 0, maxOne = 0;
+    nvmtl_privtex_limits(&maxN, &capBytes, &maxOne);
+    if (!nvmtl_privtex_enabled() || !img || !img->img || !img->alloc || img->alloc > maxOne ||
+        img->placed || img->sysmem || img->vpair) return;
+    nvk_image evict[NVMTL_PRIVTEX_MAX];
+    uint32_t nev = 0;
+    os_unfair_lock_lock(&gPrivTexLock);
+    while (gPrivTexN > 0 && (gPrivTexN >= maxN || gPrivTexBytes + img->alloc > capBytes)) {
+        evict[nev++] = gPrivTex[0].img;
+        if (gPrivTexBytes >= gPrivTex[0].img.alloc) gPrivTexBytes -= gPrivTex[0].img.alloc; else gPrivTexBytes = 0;
+        gPrivTexN--;
+        if (gPrivTexN) memmove(&gPrivTex[0], &gPrivTex[1], gPrivTexN * sizeof gPrivTex[0]);
+    }
+    if (gPrivTexN < maxN && gPrivTexBytes + img->alloc <= capBytes) {
+        gPrivTex[gPrivTexN].img = *img;
+        memcpy(gPrivTex[gPrivTexN].key, key, sizeof gPrivTex[0].key);
+        gPrivTexBytes += img->alloc;
+        gPrivTexN++;
+        memset(img, 0, sizeof *img);
+    }
+    os_unfair_lock_unlock(&gPrivTexLock);
+    for (uint32_t k = 0; k < nev; k++) nvmtl_vk_image_destroy(&evict[k]);
+}
 @implementation NVMTLTexture
 + (instancetype)alloc { nvmtl_tex_objs_made++; return [super alloc]; }
 - (void)setResponsibleProcess:(int)pid { static int said; if (!said++) nvlog("setResponsibleProcess: pid %d on a texture - per-process attribution is not kept; nothing to set (said once)", pid); }
@@ -1191,6 +1249,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
     if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
     if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
+    if (!_parent && _privParkable && !_viewParent && !_backBuf && !_heap && !_subHeap && !_surf &&
+        !_vramOn && !_hostOn && !_hostCopy && !_drawable && !_shareable && !_resid &&
+        !_parkable && !_bparkable && _i.img) nvmtl_privtex_park(&_i, _privKey);
     if (!_parent) nvmtl_vk_image_destroy(&_i);
     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
     if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
