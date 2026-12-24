@@ -180,9 +180,24 @@ static BOOL nvmtl_spirv_declared(NSData *spv, uint64_t decl[2][8])
         if ((set[k] == 0 || set[k] == 1) && bind[k] >= 0 && bind[k] < 512) decl[set[k]][bind[k] >> 6] |= 1ull << (bind[k] & 63);
     free(set); free(bind); return YES;
 }
+static char nvmtl_embedded_spv_plan_key;
 static NSArray<NVMTLEmbeddedPlan *> *nvmtl_embedded_plan(NVMTLFunction *fn) {
     NSArray *cached = objc_getAssociatedObject(fn, &nvmtl_embedded_plan_key);
     if (cached) return cached;
+    NSData *spv = fn->_spirv;
+    if (spv) {
+        NSArray *shared = objc_getAssociatedObject(spv, &nvmtl_embedded_spv_plan_key);
+        if (shared) {
+            @synchronized(fn) {
+                cached = objc_getAssociatedObject(fn, &nvmtl_embedded_plan_key);
+                if (!cached) {
+                    cached = shared;
+                    objc_setAssociatedObject(fn, &nvmtl_embedded_plan_key, cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            }
+            return cached;
+        }
+    }
     @synchronized(fn) {
         cached = objc_getAssociatedObject(fn, &nvmtl_embedded_plan_key);
         if (cached) return cached;
@@ -211,6 +226,7 @@ static NSArray<NVMTLEmbeddedPlan *> *nvmtl_embedded_plan(NVMTLFunction *fn) {
             nvlog("tier2: %s reads %u argument-buffer texture(s) through the bindless heap; %lu field(s) still bound per draw",
                   fn->_fname.UTF8String, heapRouted, (unsigned long)plans.count); }
         cached = [plans copy];
+        if (spv) objc_setAssociatedObject(spv, &nvmtl_embedded_spv_plan_key, cached, OBJC_ASSOCIATION_RETAIN);
         objc_setAssociatedObject(fn, &nvmtl_embedded_plan_key, cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return cached;
     }

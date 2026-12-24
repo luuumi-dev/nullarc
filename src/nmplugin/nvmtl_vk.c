@@ -1197,8 +1197,18 @@ static int  pool_buffer_create_in(int vram, size_t size, nvk_buffer *out);
 static int  vpool_on(void);
 static void pool_buffer_release(nvk_buffer *b);
 #define NVMTL_BUFPARK_N     32
-#define NVMTL_BUFPARK_BYTES (256ull << 20)
-#define NVMTL_BUFPARK_MAX1  (64ull << 20)
+static inline uint64_t nvmtl_bpark_cap_bytes(void) {
+    static int ws = -1;
+    if (ws < 0) { const char *n = getprogname(); ws = (n && !strcmp(n, "WindowServer")) ? 1 : 0; }
+    return ws ? (128ull << 20) : (32ull << 20);
+}
+static inline uint64_t nvmtl_bpark_max1_bytes(void) {
+    static int ws = -1;
+    if (ws < 0) { const char *n = getprogname(); ws = (n && !strcmp(n, "WindowServer")) ? 1 : 0; }
+    return ws ? (32ull << 20) : (16ull << 20);
+}
+#define NVMTL_BUFPARK_BYTES nvmtl_bpark_cap_bytes()
+#define NVMTL_BUFPARK_MAX1  nvmtl_bpark_max1_bytes()
 static pthread_mutex_t g_bpark_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_buffer g_bpark[NVMTL_BUFPARK_N];
 static unsigned g_bpark_n;
@@ -1229,6 +1239,19 @@ static void bpark_free(nvk_buffer *b)
     if (b->bar1) g_bar1_bytes -= b->alloc;
     pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc;
     memset(b, 0, sizeof *b);
+}
+void nvmtl_vk_bpark_drain(void)
+{
+    nvk_buffer drop[NVMTL_BUFPARK_N];
+    unsigned nd = 0;
+    pthread_mutex_lock(&g_bpark_lock);
+    while (g_bpark_n > 0) {
+        drop[nd++] = g_bpark[--g_bpark_n];
+    }
+    g_bpark_bytes = 0;
+    pthread_mutex_unlock(&g_bpark_lock);
+    for (unsigned i = 0; i < nd; i++) bpark_free(&drop[i]);
+    if (nd) atomic_fetch_add(&g_bpark_drained, nd);
 }
 static int bpark_take(size_t size, int host_visible, nvk_buffer *out)
 {

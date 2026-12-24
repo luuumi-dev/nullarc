@@ -522,12 +522,31 @@ static bool nvmtl_process_is_allowed(void)
     return ok;
 }
 
+void nvmtl_libload_trim_memory(void);
+void nvmtl_vk_bpark_drain(void);
+static void nvmtl_install_mempressure_trim(void) {
+    static dispatch_once_t once;
+    static dispatch_source_t src;
+    dispatch_once(&once, ^{
+        if (getenv("NVMTL_NO_MEMPRESSURE")) return;
+        src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (!src) return;
+        dispatch_source_set_event_handler(src, ^{
+            nvmtl_vk_bpark_drain();
+            nvmtl_libload_trim_memory();
+        });
+        dispatch_resume(src);
+    });
+}
 @implementation NVMTLDevice
 + (void)load {
     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
     if (localtime_r(&now, &tm)) strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S%z", &tm);
     nvlog("NVMTLDevice +load in pid %d (static class, image-owned) image %s at %s", getpid(),
           nvmtl_image_ident((const void *)nvmtl_image_ident, me, sizeof me), ts);
+    nvmtl_install_mempressure_trim();
 }
 static void nvmtl_fill_pool_args(uint8_t *a, int second)
 {

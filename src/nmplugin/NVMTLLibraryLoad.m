@@ -425,9 +425,29 @@ static BOOL nvmtl_is_spirv(NSData *d) {
     memcpy(&magic, d.bytes, 4);
     return magic == 0x07230203;
 }
+static BOOL nvmtl_is_ws_proc(void) {
+    static int ws = -1;
+    if (ws < 0) { const char *n = getprogname(); ws = (n && !strcmp(n, "WindowServer")) ? 1 : 0; }
+    return ws != 0;
+}
 static NSCache *nvmtl_memo(void) {
     static NSCache *c; static dispatch_once_t once;
-    dispatch_once(&once, ^{ c = [NSCache new]; c.totalCostLimit = 96u << 20; c.countLimit = 256; });
+    dispatch_once(&once, ^{
+        const BOOL ws = nvmtl_is_ws_proc();
+        c = [NSCache new];
+        c.totalCostLimit = ws ? (64u << 20) : (24u << 20);
+        c.countLimit = ws ? 256 : 128;
+    });
+    return c;
+}
+static NSCache *nvmtl_airtext_cache(void) {
+    static NSCache *c; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const BOOL ws = nvmtl_is_ws_proc();
+        c = [NSCache new];
+        c.totalCostLimit = ws ? (32u << 20) : (12u << 20);
+        c.countLimit = ws ? 128 : 48;
+    });
     return c;
 }
 
@@ -952,17 +972,17 @@ static NSString *nvmtl_idx_path(NSData *key) {
     return [nvmtl_aircache_dir() stringByAppendingPathComponent:[h stringByAppendingString:@".plist"]];
 }
 static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
-@interface NVMTLLazyAirs : NSDictionary { NSDictionary *_slot; NSArray *_blob; NSMutableArray *_text; os_unfair_lock _lk; }
+@interface NVMTLLazyAirs : NSDictionary { NSDictionary *_slot; NSArray *_blob; os_unfair_lock _lk; uint64_t _uid; }
 - (instancetype)initWithSlots:(NSDictionary *)slot blobs:(NSArray *)blob;
 - (NSUInteger)blobBytes;
 @end
+static _Atomic uint64_t gLazyUidSeq;
 @implementation NVMTLLazyAirs
 - (instancetype)initWithObjects:(const id [])o forKeys:(const id<NSCopying> [])k count:(NSUInteger)n { return self; }
 - (instancetype)initWithSlots:(NSDictionary *)slot blobs:(NSArray *)blob {
     if (!(self = [super init])) return nil;
     _slot = [slot copy]; _blob = [blob copy]; _lk = OS_UNFAIR_LOCK_INIT;
-    _text = [NSMutableArray arrayWithCapacity:blob.count];
-    for (NSUInteger i = 0; i < blob.count; i++) [_text addObject:(id)kCFNull];
+    _uid = atomic_fetch_add(&gLazyUidSeq, 1) + 1;
     const unsigned long libs = atomic_fetch_add(&gLazyLibs, 1) + 1; atomic_fetch_add(&gLazyNames, slot.count);
     if (!(libs & (libs - 1))) nvlog("lazy air: %lu disk-indexed libraries hold %lu names, %lu texts decoded on first use, %lu failed",
                                     libs, atomic_load(&gLazyNames), atomic_load(&gLazyForced), atomic_load(&gLazyFail));
@@ -978,8 +998,10 @@ static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
 - (id)objectForKey:(id)key {
     NSNumber *s = _slot[key]; if (!s) return nil;
     const NSUInteger i = s.unsignedIntegerValue;
-    os_unfair_lock_lock(&_lk); id t = _text[i]; os_unfair_lock_unlock(&_lk);
-    if (t != (id)kCFNull) return t;
+    NSString *ck = [NSString stringWithFormat:@"%llx:%lu", (unsigned long long)_uid, (unsigned long)i];
+    NSCache *cache = nvmtl_airtext_cache();
+    NSString *t = [cache objectForKey:ck];
+    if (t) return t;
     NSString *ll = nvmtl_air_to_text(_blob[i]);
     if (!ll) {
         atomic_fetch_add(&gLazyFail, 1);
@@ -988,7 +1010,8 @@ static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;
         return nil;
     }
     os_unfair_lock_lock(&_lk);
-    if (_text[i] == (id)kCFNull) { _text[i] = ll; atomic_fetch_add(&gLazyForced, 1); } else ll = _text[i];
+    NSString *existing = [cache objectForKey:ck];
+    if (!existing) { [cache setObject:ll forKey:ck cost:ll.length]; atomic_fetch_add(&gLazyForced, 1); } else ll = existing;
     os_unfair_lock_unlock(&_lk);
     const unsigned long f = atomic_load(&gLazyForced);
     if (!(f & (f - 1))) nvlog("lazy air: %lu texts decoded on first use across %lu disk-indexed libraries holding %lu names (%lu failed)",
@@ -1125,18 +1148,36 @@ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSDa
 NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib(NSData *lib, NSDictionary **stageOut, NSDictionary **airOut) {
     return nvmtl_translate_metallib_k(lib, nil, stageOut, airOut); }
 
+static NSObject *gLibIdxLock;
+static NSMutableDictionary *gLibIdxEntries;
+static NSMapTable *gLibIdxWeakEntries;
+static NSMutableArray *gLibIdxLru;
+static NSUInteger gLibIdxRetainedBytes;
+static void nvmtl_libidx_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gLibIdxLock=[NSObject new]; gLibIdxEntries=[NSMutableDictionary new]; gLibIdxWeakEntries=[NSMapTable strongToWeakObjectsMapTable]; gLibIdxLru=[NSMutableArray new]; });
+}
+void nvmtl_libload_trim_memory(void) {
+    [nvmtl_airtext_cache() removeAllObjects];
+    [nvmtl_memo() removeAllObjects];
+    if (gLibIdxLock) {
+        @synchronized(gLibIdxLock) {
+            [gLibIdxEntries removeAllObjects];
+            [gLibIdxLru removeAllObjects];
+            gLibIdxRetainedBytes = 0;
+        }
+    }
+}
 NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSData *knownKey, NSDictionary **stageOut, NSDictionary **airOut) {
     if (stageOut) *stageOut = nil;
     if (airOut) *airOut = nil;
     if (!lib) return nil;
-    static NSObject *lock;
-    static NSMutableDictionary *entries;
-    static NSMapTable *weakEntries;
     static char metadataKey;
-    static NSMutableArray *lru;
-    static NSUInteger retainedBytes;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ lock=[NSObject new]; entries=[NSMutableDictionary new]; weakEntries=[NSMapTable strongToWeakObjectsMapTable]; lru=[NSMutableArray new]; });
+    nvmtl_libidx_init();
+    NSObject *lock = gLibIdxLock;
+    NSMutableDictionary *entries = gLibIdxEntries;
+    NSMapTable *weakEntries = gLibIdxWeakEntries;
+    NSMutableArray *lru = gLibIdxLru;
     NSData *key=knownKey.length==CC_SHA256_DIGEST_LENGTH ? knownKey : nvmtl_lib_sha256(lib);
     @synchronized(lock) {
         NSDictionary *hit=[weakEntries objectForKey:key];
@@ -1144,7 +1185,7 @@ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSDa
         if(hit) {
             [lru removeObject:key];[lru addObject:key];
             if(stageOut)*stageOut=meta[0];if(airOut)*airOut=meta[1];
-            nvlog("library index: hit bytes=%lu retained=%lu entries=%lu",(unsigned long)lib.length,(unsigned long)retainedBytes,(unsigned long)entries.count);
+            nvlog("library index: hit bytes=%lu retained=%lu entries=%lu",(unsigned long)lib.length,(unsigned long)gLibIdxRetainedBytes,(unsigned long)entries.count);
             return hit;
         }
     }
@@ -1152,7 +1193,9 @@ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSDa
     NSDictionary *fns=nvmtl_index_metallib_disk(lib,key,&stages,&airs);
     if(stageOut)*stageOut=stages;if(airOut)*airOut=airs;
     if(!fns || !stages || !airs)return fns;
-    const NSUInteger budget=128ull*1024*1024;
+    const BOOL isWs = nvmtl_is_ws_proc();
+    const NSUInteger budget = isWs ? (64ull*1024*1024) : (24ull*1024*1024);
+    const NSUInteger maxEnt = isWs ? 16 : 8;
     NSUInteger cost=4096;
     for(NSData *data in fns.allValues) { if(cost>budget || data.length>budget-cost){cost=budget+1;break;}cost+=data.length; }
     const BOOL lazyAirs=[airs isKindOfClass:NVMTLLazyAirs.class];
@@ -1168,14 +1211,14 @@ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSDa
         NSDictionary *existing=[weakEntries objectForKey:key];
         if(!existing) {
             [lru removeObject:key];
-            while(lru.count && (lru.count>=16 || (cost<=budget && retainedBytes>budget-cost))) {
+            while(lru.count && (lru.count>=maxEnt || (cost<=budget && gLibIdxRetainedBytes>budget-cost))) {
                 NSData *old=lru.firstObject;NSDictionary *owned=entries[old];
-                if(owned)retainedBytes-=[objc_getAssociatedObject(owned,&metadataKey)[2] unsignedIntegerValue];
+                if(owned)gLibIdxRetainedBytes-=[objc_getAssociatedObject(owned,&metadataKey)[2] unsignedIntegerValue];
                 [entries removeObjectForKey:old];[weakEntries removeObjectForKey:old];[lru removeObjectAtIndex:0];
             }
             [weakEntries setObject:fns forKey:key];[lru addObject:key];
-            if(cost<=budget){entries[key]=fns;retainedBytes+=cost;}
-            nvlog("library index: stored cost=%lu retained=%lu entries=%lu weak=%d",(unsigned long)cost,(unsigned long)retainedBytes,(unsigned long)lru.count,cost>budget);
+            if(cost<=budget){entries[key]=fns;gLibIdxRetainedBytes+=cost;}
+            nvlog("library index: stored cost=%lu retained=%lu entries=%lu weak=%d",(unsigned long)cost,(unsigned long)gLibIdxRetainedBytes,(unsigned long)lru.count,cost>budget);
         }
     }
     return fns;
@@ -1379,6 +1422,7 @@ static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const 
     return result;
 }
 
+static char gReflParsedKey;
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function)
 {
     if (!function) return nil;
@@ -1391,10 +1435,18 @@ NSDictionary *nvmtl_function_reflection(NVMTLFunction *function)
         char e[512] = { 0 };
         NSData *d = nvmtl_reflect_air_cached(function, ll, stage, e, sizeof e);
         if (!d) { nvlog("reflection for %s FAILED: %s", name.UTF8String, e); return nil; }
-        size_t jn = d.length;
-        NSDictionary *refl = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
-        if ([refl isKindOfClass:[NSDictionary class]] && refl.count) function->_refl = refl;
-        else nvlog("reflection for %s: JSON did not parse (%zu bytes)", name.UTF8String, jn);
+        NSDictionary *refl = objc_getAssociatedObject(d, &gReflParsedKey);
+        if (!refl) {
+            size_t jn = d.length;
+            id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+            if ([parsed isKindOfClass:[NSDictionary class]] && [(NSDictionary *)parsed count]) {
+                refl = parsed;
+                objc_setAssociatedObject(d, &gReflParsedKey, refl, OBJC_ASSOCIATION_RETAIN);
+            } else {
+                nvlog("reflection for %s: JSON did not parse (%zu bytes)", name.UTF8String, jn);
+            }
+        }
+        if (refl) function->_refl = refl;
         return function->_refl.count ? function->_refl : nil;
     }
 }
