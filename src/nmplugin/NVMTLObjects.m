@@ -2477,10 +2477,20 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     if(named.count) {
         NSString *air=_airs[name];
         if(!air){if(error)*error=[NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"named constants require retained AIR"}];return nil;}
-        NSRegularExpression *re=[NSRegularExpression regularExpressionWithPattern:@"^![0-9]+ = !\\{[^\\n]*\\.MTL_FC_INIT_[^\\n]*, !\"[^\"]+\", !\"([^\"]+)\", i32 ([0-9]+), i1 (?:true|false)\\}$" options:NSRegularExpressionAnchorsMatchLines error:NULL];
-        NSMutableDictionary *indices=[NSMutableDictionary new];
-        for(NSTextCheckingResult *m in [re matchesInString:air options:0 range:NSMakeRange(0,air.length)])
-            indices[[air substringWithRange:[m rangeAtIndex:1]]]=@([[air substringWithRange:[m rangeAtIndex:2]] longLongValue]);
+        static const void *kFcIdxKey = &kFcIdxKey;
+        const BOOL imm = ([air copy] == air);
+        NSDictionary *indices = imm ? objc_getAssociatedObject(air, kFcIdxKey) : nil;
+        if (!indices) {
+            static NSRegularExpression *re; static dispatch_once_t reOnce;
+            dispatch_once(&reOnce, ^{
+                re = [NSRegularExpression regularExpressionWithPattern:@"^![0-9]+ = !\\{[^\\n]*\\.MTL_FC_INIT_[^\\n]*, !\"[^\"]+\", !\"([^\"]+)\", i32 ([0-9]+), i1 (?:true|false)\\}$" options:NSRegularExpressionAnchorsMatchLines error:NULL];
+            });
+            NSMutableDictionary *built = [NSMutableDictionary new];
+            for(NSTextCheckingResult *m in [re matchesInString:air options:0 range:NSMakeRange(0,air.length)])
+                built[[air substringWithRange:[m rangeAtIndex:1]]]=@([[air substringWithRange:[m rangeAtIndex:2]] longLongValue]);
+            indices = [built copy];
+            if (imm) objc_setAssociatedObject(air, kFcIdxKey, indices, OBJC_ASSOCIATION_RETAIN);
+        }
         MTLFunctionConstantValues *merged=[MTLFunctionConstantValues new];
         NSUInteger applied=0;
         for(id v in named) {

@@ -47,7 +47,39 @@ typedef int (*nvmtl_lower_ex_fn)(const uint8_t *, size_t, uint32_t, uint8_t **, 
 static nvmtl_lower_ex_fn xlate_lower_ex;
 static nvmtl_translate_fn xlate;
 static char gXlateTag[80] = "untagged";
+static NSString *nvmtl_spvcache_dir(void);
+static int nvmtl_is_hex64(const char *h) {
+    if (!h) return 0;
+    for (int i = 0; i < 64; i++) {
+        char c = h[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return h[64] == 0;
+}
 static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capacity) {
+    struct stat st;
+    const BOOL haveStat = (path && stat(path, &st) == 0);
+    NSString *dir = nvmtl_spvcache_dir();
+    char stampPath[PATH_MAX] = {0};
+    if (haveStat && dir && [dir getFileSystemRepresentation:stampPath maxLength:sizeof stampPath - 32]) {
+        strlcat(stampPath, "/xlate-tag.stamp", sizeof stampPath);
+        int sfd = open(stampPath, O_RDONLY | O_CLOEXEC);
+        if (sfd >= 0) {
+            char buf[256]; ssize_t rn = read(sfd, buf, sizeof buf - 1); close(sfd);
+            if (rn > 0) {
+                buf[rn] = 0;
+                unsigned long long dev = 0, ino = 0; long long sz = 0, ms = 0, mn = 0;
+                char hex[80] = {0};
+                if (sscanf(buf, "%llu %llu %lld %lld %lld sha256-%64s", &dev, &ino, &sz, &ms, &mn, hex) == 6 &&
+                    dev == (unsigned long long)st.st_dev && ino == (unsigned long long)st.st_ino &&
+                    sz == (long long)st.st_size && ms == (long long)st.st_mtimespec.tv_sec &&
+                    mn == (long long)st.st_mtimespec.tv_nsec && nvmtl_is_hex64(hex)) {
+                    snprintf(tag, capacity, "sha256-%s", hex);
+                    return;
+                }
+            }
+        }
+    }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     CC_SHA256_CTX context; CC_SHA256_Init(&context);
     BOOL complete = fd >= 0; uint8_t buffer[65536];
@@ -66,6 +98,26 @@ static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capac
         char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
         for (size_t i = 0; i < sizeof digest; ++i) snprintf(hex + 2*i, 3, "%02x", digest[i]);
         snprintf(tag, capacity, "sha256-%s", hex);
+        if (haveStat && stampPath[0]) {
+            char tmpPath[PATH_MAX];
+            if (snprintf(tmpPath, sizeof tmpPath, "%s.%d.tmp", stampPath, (int)getpid()) < (int)sizeof tmpPath) {
+                int wfd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+                if (wfd >= 0) {
+                    char line[256];
+                    int ln = snprintf(line, sizeof line, "%llu %llu %lld %lld %lld sha256-%s\n",
+                                      (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+                                      (long long)st.st_size, (long long)st.st_mtimespec.tv_sec,
+                                      (long long)st.st_mtimespec.tv_nsec, hex);
+                    if (ln > 0 && write(wfd, line, (size_t)ln) == ln) {
+                        fchmod(wfd, 0666);
+                        close(wfd);
+                        if (rename(tmpPath, stampPath) != 0) unlink(tmpPath);
+                    } else {
+                        close(wfd); unlink(tmpPath);
+                    }
+                }
+            }
+        }
     } else {
         snprintf(tag, capacity, "private-%d-%llx", getpid(),
                  (unsigned long long)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
@@ -2024,7 +2076,18 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
-    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+    BOOL hasDyldTable = NO;
+    if (fn->_air.length && !dylibs.count) {
+        static const void *kDyldTblKey = &kDyldTblKey;
+        const BOOL imm = ([fn->_air copy] == fn->_air);
+        NSNumber *cached = imm ? objc_getAssociatedObject(fn->_air, kDyldTblKey) : nil;
+        if (cached) hasDyldTable = cached.boolValue;
+        else {
+            hasDyldTable = [fn->_air rangeOfString:@"@air.dyld_lib_table" options:NSLiteralSearch].location != NSNotFound;
+            if (imm) objc_setAssociatedObject(fn->_air, kDyldTblKey, @(hasDyldTable), OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    if (fn->_air.length && (dylibs.count || hasDyldTable)) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
         fn = df;
