@@ -237,6 +237,8 @@ int main() {
 using IOReturn=int;
 constexpr int kIOReturnNotReady=1, kIOReturnBadArgument=2, kIOReturnBusy=3, kIOReturnSuccess=0;
 void bzero(void *p, size_t n) { std::memset(p,0,n); }
+uint64_t mach_absolute_time() { return 1; }
+static int gGfxCg=1;
 template<class... T> void IOLog(const char *, T...) {}
 struct Lock { bool held=false; };
 void IOLockLock(Lock *l) { assert(!l->held); l->held=true; }
@@ -251,8 +253,10 @@ struct PhxBringup {
     Memory memory, doorbell;
     Memory *fbAper=&memory, *doorbellMap=&doorbell, *mmio=&memory;
     uint64_t fbMcBase=1, fbAperLen=4096, gSeq=7;
+    volatile uint64_t lastSubmitAbs=0;
     bool hangCall=true;
     bool vmHealthy() const { return true; }
+    void enableGfxClockGating() {}
     Lock mutex; Lock *gpuLock=&mutex;
     GpuQueue gq[2]{};
     void hdpFlush() {}

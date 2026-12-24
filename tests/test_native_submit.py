@@ -30,6 +30,8 @@ struct Lock { bool held=false; };
 void IOLockLock(Lock *l) { assert(!l->held); l->held=true; }
 void IOLockUnlock(Lock *l) { assert(l->held); l->held=false; }
 void IODelay(unsigned) {}
+uint64_t mach_absolute_time() { return 1; }
+void thread_call_enter(void *) {}
 void bcopy(const void *s,void *d,size_t n) { std::memmove(d,s,n); }
 template<class... T> void IOLog(const char *,T...) {}
 unsigned allocations=0; bool failAllocation=false;
@@ -44,6 +46,10 @@ struct PhxBringup {
     GpuQueue gq[2]{};
     Lock mutex; Lock *gpuLock=&mutex;
     uint64_t hwTick=0,gSeq=0,fbMcBase=0x8000000000ull;
+    volatile uint64_t lastSubmitAbs=0;
+    volatile int32_t gfxClockIdle=0;
+    void *gfxBoostCall=nullptr;
+    volatile bool hangStop=false;
     bool fault=false,flushOk=false;
     Memory ring,doorbell; Memory *fbAper=&ring,*doorbellMap=&doorbell;
     unsigned packetWrites=0,registerWrites=0;
