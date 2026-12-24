@@ -3449,6 +3449,22 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
 static _Atomic unsigned long long g_g1_refused;
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
+static NSString *nvmtl_addr_disk_path(const void *data, size_t len, uint32_t flags, int ubo, int ag_on) {
+    if (getenv("NVMTL_NO_ADDR_CACHE") || getenv("NVMTL_SPVCACHE_OFF")) return nil;
+    if (!nvmtl_xlate_ready() || !strcmp(gXlateTag, "untagged")) return nil;
+    NSString *dir = nvmtl_spvcache_dir();
+    if (!dir) return nil;
+    CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
+    uint32_t hdr[4] = { 0x52444441u, flags, (uint32_t)(ubo != 0), (uint32_t)(ag_on != 0) };
+    uint64_t l64 = (uint64_t)len;
+    CC_SHA256_Update(&ctx, hdr, sizeof hdr);
+    CC_SHA256_Update(&ctx, &l64, sizeof l64);
+    CC_SHA256_Update(&ctx, data, (CC_LONG)len);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(digest, &ctx);
+    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.addr1.%s.c3.spv", hex, gXlateTag]];
+}
 static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
     static NSMutableDictionary *cache; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     NSMutableData *key = [NSMutableData dataWithBytes:&flags length:sizeof flags];
@@ -3461,7 +3477,43 @@ static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t fla
         return hit[0] == (id)[NSNull null] ? nil : hit[0];
     }
     uint32_t got[4] = {0};
-    NSData *d = nvmtl_address_shader_g_uncached(data, len, flags, got);
+    NSData *d = nil;
+    const int ubo = nvmtl_table_ubo(), ag_on = nvmtl_align_guard_on();
+    NSString *dpath = nvmtl_addr_disk_path(data, len, flags, ubo, ag_on);
+    if (dpath) {
+        NSData *raw = [NSData dataWithContentsOfFile:dpath];
+        if (raw.length >= 24 + 20 && (raw.length - 24) % 4 == 0) {
+            const uint32_t *w = (const uint32_t *)raw.bytes;
+            if (w[0] == 0x52444441u && w[1] == 1u && w[6] == 0x07230203u) {
+                memcpy(got, w + 2, sizeof got);
+                d = [NSData dataWithBytes:(const uint8_t *)raw.bytes + 24 length:raw.length - 24];
+                nvmtl_cache_touch(dpath.fileSystemRepresentation);
+            }
+        }
+    }
+    if (!d) {
+        d = nvmtl_address_shader_g_uncached(data, len, flags, got);
+        if (d && d.length >= 20 && dpath && xlate_lower) {
+            uint32_t hdr[6] = { 0x52444441u, 1u, got[0], got[1], got[2], got[3] };
+            const char *dst = dpath.fileSystemRepresentation;
+            char tmp[PATH_MAX];
+            if (dst && snprintf(tmp, sizeof tmp, "%s.%d.%lx.tmp", dst, (int)getpid(), (unsigned long)pthread_self()) < (int)sizeof tmp) {
+                int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+                if (fd >= 0) {
+                    const ssize_t w1 = write(fd, hdr, sizeof hdr);
+                    const ssize_t w2 = (w1 == (ssize_t)sizeof hdr) ? write(fd, d.bytes, d.length) : -1;
+                    if (w2 == (ssize_t)d.length) {
+                        fchmod(fd, 0666);
+                        close(fd);
+                        if (rename(tmp, dst) == 0) {
+                            atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)(sizeof hdr + d.length), memory_order_relaxed);
+                            nvmtl_spvcache_trim_async([dpath stringByDeletingLastPathComponent]);
+                        } else unlink(tmp);
+                    } else { close(fd); unlink(tmp); }
+                }
+            }
+        }
+    }
     if (info) memcpy(info, got, sizeof got);
     pthread_mutex_lock(&lk);
     if (!cache || cache.count >= 4096) cache = [NSMutableDictionary new];
