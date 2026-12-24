@@ -1815,6 +1815,134 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
     }
     return r;
 }
+/* Size-bucketed VkDeviceMemory pool for transient opaque images (e.g. Liquid Glass / QuartzCore
+ * backdrop & blur surfaces whose exact (w,h) changes every frame as windows move). Reuses already
+ * GPUVM-mapped VkDeviceMemory blocks across arbitrary image dimensions/formats with zero kernel
+ * BO/GEM_VA ioctls and zero amdgpu_vamgr_free_va churn. Opt-out: NVMTL_NO_IMGMEM_POOL=1. */
+enum { NVMTL_IMGMEM_POOL_MAX = 64 };
+typedef struct { VkDeviceMemory mem; uint32_t mem_type; uint32_t sysmem; size_t cap; } nvmtl_imgmem_ent;
+static pthread_mutex_t g_imgmem_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_imgmem_ent g_imgmem[NVMTL_IMGMEM_POOL_MAX];
+static uint32_t g_imgmem_n = 0;
+static uint64_t g_imgmem_bytes = 0;
+static _Atomic uint64_t g_imgmem_hits, g_imgmem_misses, g_imgmem_parked;
+
+static int nvmtl_imgmem_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("NVMTL_NO_IMGMEM_POOL") ? 0 : 1;
+    return on;
+}
+static void nvmtl_imgmem_limits(uint32_t *maxN, uint64_t *capBytes, size_t *maxOne) {
+    static int ws = -1;
+    if (ws < 0) { const char *n = getprogname(); ws = (n && !strcmp(n, "WindowServer")) ? 1 : 0; }
+    *maxN = ws ? 64u : 16u;
+    *capBytes = ws ? (128ull << 20) : (32ull << 20);
+    *maxOne = ws ? (16ull << 20) : (8ull << 20);
+}
+static size_t nvmtl_imgmem_bucket(size_t sz, size_t maxOne) {
+    if (!sz || sz > maxOne) return 0;
+    if (sz <= (64ull << 10)) return 64ull << 10;
+    if (sz <= (1ull << 20)) {
+        size_t b = 128ull << 10;
+        while (b < sz) b <<= 1;
+        return b;
+    }
+    return (sz + ((1ull << 20) - 1)) & ~((1ull << 20) - 1);
+}
+void nvmtl_vk_imgmem_drain(void) {
+    VkDeviceMemory drop[NVMTL_IMGMEM_POOL_MAX];
+    uint32_t nd = 0;
+    pthread_mutex_lock(&g_imgmem_lock);
+    for (uint32_t i = 0; i < g_imgmem_n; i++) drop[nd++] = g_imgmem[i].mem;
+    g_imgmem_n = 0;
+    g_imgmem_bytes = 0;
+    pthread_mutex_unlock(&g_imgmem_lock);
+    for (uint32_t i = 0; i < nd; i++) pvkFreeMemory(g_dev, drop[i], NULL);
+}
+static int nvmtl_imgmem_take(uint32_t mt_bits, size_t need, VkDeviceMemory *outMem, uint32_t *outMt, size_t *outCap, uint32_t *outSys) {
+    if (!nvmtl_imgmem_on() || !need) return 0;
+    const size_t maxFit = need + (need >> 1) + (256ull << 10);
+    int best = -1;
+    size_t bestCap = (size_t)-1;
+    pthread_mutex_lock(&g_imgmem_lock);
+    for (int i = (int)g_imgmem_n - 1; i >= 0; i--) {
+        const nvmtl_imgmem_ent *e = &g_imgmem[i];
+        if (e->sysmem) continue;
+        if (!(mt_bits & (1u << e->mem_type))) continue;
+        if (e->cap >= need && e->cap <= maxFit && e->cap < bestCap) {
+            best = i; bestCap = e->cap;
+            if (e->cap == need) break;
+        }
+    }
+    if (best >= 0) {
+        nvmtl_imgmem_ent got = g_imgmem[best];
+        if (g_imgmem_bytes >= got.cap) g_imgmem_bytes -= got.cap; else g_imgmem_bytes = 0;
+        g_imgmem_n--;
+        if ((uint32_t)best < g_imgmem_n)
+            memmove(&g_imgmem[best], &g_imgmem[best + 1], (g_imgmem_n - (uint32_t)best) * sizeof g_imgmem[0]);
+        pthread_mutex_unlock(&g_imgmem_lock);
+        *outMem = got.mem; *outMt = got.mem_type; *outCap = got.cap; *outSys = got.sysmem;
+        atomic_fetch_add(&g_imgmem_hits, 1);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_imgmem_lock);
+    return 0;
+}
+static int nvmtl_imgmem_park(VkDeviceMemory mem, uint32_t mem_type, size_t cap, uint32_t sysmem) {
+    uint32_t maxN = 0; uint64_t capBytes = 0; size_t maxOne = 0;
+    nvmtl_imgmem_limits(&maxN, &capBytes, &maxOne);
+    if (!nvmtl_imgmem_on() || !mem || !cap || cap > maxOne || sysmem) return 0;
+    VkDeviceMemory evict[NVMTL_IMGMEM_POOL_MAX];
+    uint32_t nev = 0;
+    int stored = 0;
+    pthread_mutex_lock(&g_imgmem_lock);
+    while (g_imgmem_n > 0 && (g_imgmem_n >= maxN || g_imgmem_bytes + cap > capBytes)) {
+        evict[nev++] = g_imgmem[0].mem;
+        if (g_imgmem_bytes >= g_imgmem[0].cap) g_imgmem_bytes -= g_imgmem[0].cap; else g_imgmem_bytes = 0;
+        g_imgmem_n--;
+        if (g_imgmem_n) memmove(&g_imgmem[0], &g_imgmem[1], g_imgmem_n * sizeof g_imgmem[0]);
+    }
+    if (g_imgmem_n < maxN && g_imgmem_bytes + cap <= capBytes) {
+        g_imgmem[g_imgmem_n++] = (nvmtl_imgmem_ent){ mem, mem_type, sysmem, cap };
+        g_imgmem_bytes += cap;
+        stored = 1;
+        atomic_fetch_add(&g_imgmem_parked, 1);
+    }
+    pthread_mutex_unlock(&g_imgmem_lock);
+    for (uint32_t i = 0; i < nev; i++) pvkFreeMemory(g_dev, evict[i], NULL);
+    return stored;
+}
+static VkResult nvmtl_alloc_opaque_image_mem_ex(const VkMemoryRequirements *mr, nvk_image *outImg, const char *what)
+{
+    uint32_t maxN = 0; uint64_t capBytes = 0; size_t maxOne = 0;
+    nvmtl_imgmem_limits(&maxN, &capBytes, &maxOne);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t mt = 0, sys = 0;
+    size_t cap = 0;
+    if (nvmtl_imgmem_take(mr->memoryTypeBits, (size_t)mr->size, &memory, &mt, &cap, &sys)) {
+        outImg->mem = memory; outImg->sysmem = sys; outImg->mem_type = mt; outImg->mem_cap = cap;
+        return VK_SUCCESS;
+    }
+    atomic_fetch_add(&g_imgmem_misses, 1);
+    const size_t bucket = nvmtl_imgmem_on() ? nvmtl_imgmem_bucket((size_t)mr->size, maxOne) : 0;
+    VkMemoryRequirements req = *mr;
+    if (bucket > req.size) req.size = bucket;
+    VkResult result = nvmtl_vk_alloc_image_mem(&req, &memory, &sys, what);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_imgmem_n > 0) {
+        nvmtl_vk_imgmem_drain();
+        result = nvmtl_vk_alloc_image_mem(&req, &memory, &sys, what);
+    }
+    if (result == VK_SUCCESS) {
+        outImg->mem = memory;
+        outImg->sysmem = sys;
+        outImg->mem_cap = bucket ? (size_t)req.size : 0;
+        int dmt = memtype(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        outImg->mem_type = (!sys && dmt >= 0) ? (uint32_t)dmt : 0;
+        if (sys) outImg->mem_cap = 0;
+        if (!sys) nvmtl_vk_budget_charge(req.size);
+    }
+    return result;
+}
 static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem, const char *what)
 {
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -1873,8 +2001,8 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(ms)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample"), "vkAllocateMemory(ms)");
-    out->alloc = mr.size;
+    VKCK(nvmtl_alloc_opaque_image_mem_ex(&mr, out, "multisample"), "vkAllocateMemory(ms)");
+    out->alloc = out->mem_cap ? out->mem_cap : mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(ms)");
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
         { 0, 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers } };
@@ -1911,8 +2039,8 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour"), "vkAllocateMemory(image)");
-    out->alloc = mr.size;
+    VKCK(nvmtl_alloc_opaque_image_mem_ex(&mr, out, "colour"), "vkAllocateMemory(image)");
+    out->alloc = out->mem_cap ? out->mem_cap : mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory");
     VkComponentMapping swz = a8 ? (VkComponentMapping){ VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R }
                                 : (VkComponentMapping){ 0, 0, 0, 0 };
@@ -2787,19 +2915,30 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
         page->next = c->address_pages; c->address_pages = page;
     }
     uint64_t *addresses = (uint64_t *)((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES);
+    uint64_t tmp[2 * NVMTL_NBUF + NVMTL_NTEX];
     nvmtl_bindtable *t = c->table;
+    const uint64_t dummyAddr = nvmtl_vk_buffer_address(&g_dummyBuf);
+    const nvmtl_slot *slots = t ? t->s[which] : NULL;
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) {
-        nvmtl_slot *s = t ? &t->s[which][i] : NULL;
-        addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : nvmtl_vk_buffer_address(&g_dummyBuf);
+        const nvmtl_slot *s = slots ? &slots[i] : NULL;
+        tmp[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummyAddr;
     }
     uint64_t self = nvmtl_vk_buffer_address(&page->buffer);
     if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
     else self += slot * NVMTL_TABLE_BYTES;
-    for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
-    for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
-        const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
-        addresses[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
+    if (self) {
+        for (unsigned i = 0; i < NVMTL_NBUF; ++i) tmp[NVMTL_NBUF + i] = self + i * sizeof(uint64_t);
+    } else {
+        memset(&tmp[NVMTL_NBUF], 0, NVMTL_NBUF * sizeof(uint64_t));
     }
+    if (slots) {
+        const nvmtl_slot *ts = &slots[NVMTL_NBUF];
+        for (unsigned i = 0; i < NVMTL_NTEX; ++i)
+            tmp[2 * NVMTL_NBUF + i] = (ts[i].kind == NVMTL_SLOT_TEX && ts[i].h) ? (uint64_t)ts[i].size : 0;
+    } else {
+        memset(&tmp[2 * NVMTL_NBUF], 0, NVMTL_NTEX * sizeof(uint64_t));
+    }
+    memcpy(addresses, tmp, sizeof tmp);
     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
     c->address_count++;
     return 0;
@@ -3386,8 +3525,8 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(depth)");
     out->usage = (uint32_t)ici.usage;
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth"), "vkAllocateMemory(depth)");
-    out->alloc = mr.size;
+    VKCK(nvmtl_alloc_opaque_image_mem_ex(&mr, out, "depth"), "vkAllocateMemory(depth)");
+    out->alloc = out->mem_cap ? out->mem_cap : mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(depth)");
     VkImageViewType vt = out->mtl_type == 3 || out->mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : out->mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE
                        : out->mtl_type == 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
@@ -6031,7 +6170,13 @@ void nvmtl_vk_image_destroy(nvk_image *i)
     g_img_gone++;
     if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
-    if (!i->placed && i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
+    if (!i->placed && i->mem) {
+        if (!nvmtl_imgmem_park((VkDeviceMemory)i->mem, i->mem_type, i->mem_cap, i->sysmem))
+            pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL);
+        g_alloc_bytes -= i->alloc;
+        if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; }
+        else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }
+    }
     memset(i, 0, sizeof *i);
 }
 
@@ -6078,7 +6223,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
     g_alloc_bytes += mr.size;
     if (to_sysmem) { g_sys_bytes += mr.size; g_sys_align += aligned; g_res1_off++; g_res1_off_b += i->alloc; }
     else { g_vram_bytes += mr.size; g_img_align += aligned; nvmtl_vk_budget_charge(mr.size); g_res1_on++; g_res1_on_b += mr.size; }
-    i->img = img; i->mem = mem; i->view = view; i->alloc = mr.size; i->sysmem = to_sysmem ? 1 : 0; i->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    i->img = img; i->mem = mem; i->view = view; i->alloc = mr.size; i->sysmem = to_sysmem ? 1 : 0; i->layout = VK_IMAGE_LAYOUT_UNDEFINED; i->mem_cap = 0; i->mem_type = 0;
     return 0;
 }
 
