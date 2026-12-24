@@ -1022,38 +1022,60 @@ static unsigned gIopLogs = 0;
 #define NVIOPLOG(fmt, ...) do { if (gIopLogs < NVIOP_LOG_MAX) { gIopLogs++; ALOG("iop: " fmt, ##__VA_ARGS__); } } while (0)
 #define NVIOP_FAIL(rc, fmt, ...) do { OSAddAtomic64(1, &gCntIopFail); NVIOPLOG(fmt, ##__VA_ARGS__); return (rc); } while (0)
 
+static IOLock *gIopMapLock;
+static inline void nvIopMapLock(void) {
+    if (!gIopMapLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gIopMapLock)) IOLockFree(l); }
+    if (gIopMapLock) IOLockLock(gIopMapLock);
+}
+static inline void nvIopMapUnlock(void) {
+    if (gIopMapLock) IOLockUnlock(gIopMapLock);
+}
+static bool nvAccelIopCopyAsyncBusy(const void *pipe);
+static void nvAccelIopCopyAsyncDrain(const void *pipe);
+
 void NVDisplayPipe::iopDropSources()
 {
+    nvIopMapLock();
     for (unsigned i = 0; i < kIopSrcSlots; i++) {
         NVIopSrc *e = &fIopSrc[i];
         if (e->map) { e->map->release(); e->map = nullptr; }
         if (e->md)  { e->md->complete(); e->md->release(); e->md = nullptr; }
         e->id = 0;
     }
+    nvIopMapUnlock();
 }
 
 void NVDisplayPipe::free()
 {
+    nvAccelIopCopyAsyncDrain(this);
     iopDropSources();
     IOAccelLegacyDisplayPipe::free();
 }
 
 const void *NVDisplayPipe::iopMapSurface(unsigned id, IOMemoryDescriptor *md, unsigned long long need)
 {
+    nvIopMapLock();
     for (unsigned i = 0; i < kIopSrcSlots; i++)
-        if (fIopSrc[i].md == md && fIopSrc[i].id == id && fIopSrc[i].map)
-            return (fIopSrc[i].map->getLength() >= need) ? (const void *)fIopSrc[i].map->getVirtualAddress() : nullptr;
-    if (md->getLength() < need) return nullptr;
+        if (fIopSrc[i].md == md && fIopSrc[i].id == id && fIopSrc[i].map) {
+            const void *va = (fIopSrc[i].map->getLength() >= need) ? (const void *)fIopSrc[i].map->getVirtualAddress() : nullptr;
+            nvIopMapUnlock();
+            return va;
+        }
+    if (md->getLength() < need) { nvIopMapUnlock(); return nullptr; }
     NVIopSrc *e = &fIopSrc[fIopNext % kIopSrcSlots]; fIopNext++;
     if (e->map) { e->map->release(); e->map = nullptr; }
     if (e->md)  { e->md->complete(); e->md->release(); e->md = nullptr; }
     e->id = 0;
-    if (md->prepare() != kIOReturnSuccess) return nullptr;
+    if (md->prepare() != kIOReturnSuccess) { nvIopMapUnlock(); return nullptr; }
     IOMemoryMap *m = md->map(kIOMapReadOnly);
-    if (!m) { md->complete(); return nullptr; }
+    if (!m) { md->complete(); nvIopMapUnlock(); return nullptr; }
     md->retain(); e->md = md; e->map = m; e->id = id;
-    NVIOPLOG("mapped source surface 0x%x (%llu bytes) into slot %u", id, (unsigned long long)m->getLength(), (fIopNext - 1) % kIopSrcSlots);
-    return (const void *)m->getVirtualAddress();
+    const void *va = (const void *)m->getVirtualAddress();
+    const unsigned long long len = (unsigned long long)m->getLength();
+    const unsigned slot = (fIopNext - 1) % kIopSrcSlots;
+    nvIopMapUnlock();
+    NVIOPLOG("mapped source surface 0x%x (%llu bytes) into slot %u", id, len, slot);
+    return va;
 }
 
 IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
@@ -1143,7 +1165,7 @@ static int gIopVsync = 1;   // phxboot turns it on once the panel is armed
 static SInt64 gCntIopVsyncWaits, gCntIopVsyncLate;
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
-    if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;
+    if (gNvIop == 0 || nvAccelIopAsyncBusy(this) || nvAccelIopCopyAsyncBusy(this)) return false;
     if (!gIopVsync || !gPhxFrameAbs || !fIopVblSeq) return true;
     if (__atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE) != fIopVblSeq) { fIopVblSeq = 0; return true; }
     if (mach_absolute_time() - gIopLastAbs > 2 * gPhxFrameAbs) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
@@ -1156,6 +1178,110 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
 static void nvAccelIopHome(IOService *fb, unsigned head);
+static int gIopAsyncCopy = 1;
+static SInt64 gCntIopAsyncCopy, gCntIopAsyncCopyDrop;
+static bool nvAccelIopCopyAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, uint64_t submitVbl);
+static void nvAccelIopBlitRows(const volatile unsigned int *src, volatile unsigned int *d,
+                               unsigned w, unsigned h, unsigned pitch, unsigned dpitch, bool l10r, bool allowSse)
+{
+    const unsigned words = (((pitch < dpitch) ? pitch : dpitch) & ~3u) / 4;
+    const unsigned spr = pitch / 4, dpr = dpitch / 4;
+    const bool wide = ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
+    const bool sse = allowSse && gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
+    uint8_t xmmSave[160] __attribute__((aligned(16)));
+    if (sse) nvIopSSEBegin(xmmSave);
+    for (unsigned y = 0; y < h; y++) {
+        const volatile unsigned int *sp = src + (unsigned long)y * spr;
+        volatile unsigned int *dp = d + (unsigned long)y * dpr;
+        unsigned x = 0;
+        if (sse && words >= 16) {
+            x = words & ~15u;
+            nvIopRowSSE((const void *)sp, (void *)(uintptr_t)dp, (unsigned long)x * 4, l10r);
+        }
+        if (wide) {
+            const volatile uint64_t *sq = (const volatile uint64_t *)sp;
+            uint64_t *dq = (uint64_t *)(uintptr_t)dp;
+            const unsigned pairs = words / 2;
+            if (l10r) {
+                for (unsigned i = x / 2; i < pairs; i++) {
+                    const uint64_t v = sq[i];
+                    const uint64_t px = ((v >> 6) & 0x00ff000000ff0000ull) | ((v >> 4) & 0x0000ff000000ff00ull) | ((v >> 2) & 0x000000ff000000ffull);
+                    __asm__ __volatile__("movnti %1, %0" : "=m"(dq[i]) : "r"(0xff000000ff000000ull | px));
+                }
+            } else {
+                unsigned i = x / 2;
+                for (; i + 4 <= pairs; i += 4) {
+                    const uint64_t v0 = sq[i], v1 = sq[i + 1], v2 = sq[i + 2], v3 = sq[i + 3];
+                    __asm__ __volatile__(
+                        "movnti %4, %0\n\t" "movnti %5, %1\n\t" "movnti %6, %2\n\t" "movnti %7, %3"
+                        : "=m"(dq[i]), "=m"(dq[i + 1]), "=m"(dq[i + 2]), "=m"(dq[i + 3])
+                        : "r"(v0), "r"(v1), "r"(v2), "r"(v3));
+                }
+                for (; i < pairs; i++) __asm__ __volatile__("movnti %1, %0" : "=m"(dq[i]) : "r"((uint64_t)sq[i]));
+            }
+            if (x < pairs * 2) x = pairs * 2;
+        }
+        unsigned int *dw = (unsigned int *)(uintptr_t)dp;
+        for (; x < words; x++) {
+            const unsigned v = sp[x];
+            const unsigned px = l10r ? 0xff000000u | ((v >> 6) & 0xff0000u) | ((v >> 4) & 0xff00u) | ((v >> 2) & 0xffu) : v;
+            __asm__ __volatile__("movnti %1, %0" : "=m"(dw[x]) : "r"(px));
+        }
+    }
+    if (sse) nvIopSSEEnd(xmmSave);
+    __asm__ __volatile__("sfence" ::: "memory");
+}
+
+static IOReturn nvAccelIopCopySurfaceNow(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, uint64_t submitVbl, bool allowSse)
+{
+    NVAccel *a = NVAccel::gAccel;
+    if (!a || !fb || !s || !pipe) return kIOReturnBadArgument;
+    nvSurfWaitReady(s->getSurfaceID());
+    if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
+    const unsigned fmt = s->getPixelFormat();
+    const bool l10r = fmt == 0x6C313072u;
+    if (fmt != 0x42475241u && !l10r) return kIOReturnUnsupported;
+    const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
+    if (!W || !H || P < 4 || W > 16384 || H > 16384 || P > 16384ull * 8) return kIOReturnBadArgument;
+    if (P < 4 * W || (P & 3)) return kIOReturnBadArgument;
+    IOMemoryDescriptor *md = s->getMemoryDescriptor();
+    if (!md) return kIOReturnNoMemory;
+    const volatile unsigned int *src = (const volatile unsigned int *)pipe->iopMapSurface(s->getSurfaceID(), md, H * P);
+    if (!src) return kIOReturnVMError;
+    const unsigned w = (unsigned)W, h = (unsigned)H, pitch = (unsigned)P;
+    struct NVRMVramRequest q;
+    for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
+    q.version = NVRM_VRAM_ABI_VERSION;
+    IOReturn ret = a->askFramebufferForScanout(&q, fb);
+    if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) return kIOReturnNotReady;
+    if (w != q.width || h != q.height) return kIOReturnBadArgument;
+    nvAccelIopHome(fb, head);
+    const uint64_t t0 = mach_absolute_time();
+    if (gPhxFrameAbs) {
+        const uint64_t prev = gIopLastAbs, fr = gPhxFrameAbs;
+        gIopLastAbs = t0;
+        if (prev && t0 > prev) {
+            const uint64_t g = t0 - prev;
+            OSAddAtomic64(1, &gCntIopGap[g < fr * 3 / 2 ? 0 : g < fr * 5 / 2 ? 1 : g < fr * 7 / 2 ? 2 : 3]);
+        }
+        const uint64_t v = gPhxVblLastAbs;
+        if (v && t0 > v) { uint64_t ns; absolutetime_to_nanoseconds(t0 - v, &ns); OSAddAtomic64((SInt64)(ns / 1000), &gIopPhaseUsSum); }
+    }
+    nvAccelIopBlitRows(src, (volatile unsigned int *)q.kva, w, h, pitch, q.pitch, l10r, allowSse);
+    __atomic_store_n(&pipe->fIopVblSeq, submitVbl, __ATOMIC_RELEASE);
+    {
+        uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        const SInt64 us = (SInt64)(ns / 1000);
+        gIopCopyUs = us; OSAddAtomic64(us, &gIopCopyUsSum);
+        if (us > gIopCopyUsMax) gIopCopyUsMax = us;
+    }
+    OSAddAtomic64(1, &gCntIopSrcSurf);
+    OSAddAtomic64(1, &gCntIopOk);
+    OSAddAtomic64(1, &gCntIopOkHead[head]);
+    OSAddAtomic64(1, &gCntIopAsyncCopy);
+    return kIOReturnSuccess;
+}
+
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
@@ -1195,6 +1321,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     } else if (s && nvAccelIopFlip(fb, head, s, this)) {
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
+    } else if (s && gIopAsyncCopy && head < kNvMaxFB && fb->metaCast("PhxAMDFB")) {
+        const unsigned fmt = s->getPixelFormat();
+        if (fmt != 0x42475241u && fmt != 0x6C313072u) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA or l10r", s->getSurfaceID(), fmt);
+        const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
+        if (!W || !H || P < 4 * W || (P & 3) || W > 16384 || H > 16384 || P > 16384ull * 8) NVIOP_FAIL(kIOReturnBadArgument, "surface geometry %llux%llu pitch %llu", W, H, P);
+        const uint64_t submitVbl = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
+        if (nvAccelIopCopyAsyncStart(this, fb, head, s, submitVbl)) return kIOReturnSuccess;
+        return nvAccelIopCopySurfaceNow(this, fb, head, s, submitVbl, true);
     } else if (s) {
         // A copied frame must come from the surface's newest pixels. Copying while they were still only in VRAM put a
         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
@@ -1604,6 +1738,9 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gI
 NVACCEL_CNT(nvaccel_iop_async_flips,   gCntIopAsync,        "swaps completed asynchronously");
 NVACCEL_CNT(nvaccel_iop_async_refused, gCntIopAsyncRefused, "async swaps NVKMS refused (that frame stayed off the panel)");
 NVACCEL_CNT(nvaccel_iop_async_drop,    gCntIopAsyncDrop,    "frames dropped because a flip was still in flight past a refresh period");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_async_copy, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopAsyncCopy, 0, "1 = offload PhxAMDFB GPU wait + scanout copy to a thread call (keeps WindowServer main thread non-blocking)");
+NVACCEL_CNT(nvaccel_iop_async_copies,  gCntIopAsyncCopy,    "PhxAMDFB scanout copies completed asynchronously");
+NVACCEL_CNT(nvaccel_iop_async_copy_drop, gCntIopAsyncCopyDrop, "PhxAMDFB queued copy frames superseded by a newer frame");
 static SInt64 gCntIopLate;
 NVACCEL_CNT(nvaccel_iop_late,          gCntIopLate,         "frames kept on the panel because the previous flip had not reached it yet (framebuffer answered busy)");
 static int gCrcHead = 0;
@@ -1663,6 +1800,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_copy);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_copies);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_copy_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h2);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h3);
@@ -2247,6 +2386,97 @@ static bool nvAccelIopAsyncStart(void *pipe, IOService *fb, unsigned head, IOSur
     e->pipe = pipe; e->fb = fb; e->s = s;
     for (unsigned i = 0; i < sizeof *f; i++) ((volatile unsigned char *)&e->f)[i] = ((const unsigned char *)f)[i];
     __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
+    thread_call_enter(e->call);
+    return true;
+}
+struct NVIopCopyAsync {
+    NVDisplayPipe *pipe;
+    IOService *fb;
+    IOSurface *s;
+    uint64_t submitVbl;
+    volatile SInt32 busy;
+    struct thread_call *call;
+    IOSurface *next;
+    uint64_t nextVbl;
+};
+static NVIopCopyAsync gIopCopyAs[kNvMaxFB];
+static IOLock *gIopCopyAsLock;
+static bool nvAccelIopCopyAsyncBusy(const void *pipe)
+{
+    for (unsigned h = 0; h < kNvMaxFB; h++)
+        if (gIopCopyAs[h].pipe == pipe && __atomic_load_n(&gIopCopyAs[h].busy, __ATOMIC_ACQUIRE)) return true;
+    return false;
+}
+static void nvAccelIopCopyAsyncDrain(const void *pipe)
+{
+    if (!gIopCopyAsLock) return;
+    for (unsigned h = 0; h < kNvMaxFB; h++) {
+        NVIopCopyAsync *e = &gIopCopyAs[h];
+        IOLockLock(gIopCopyAsLock);
+        while (e->pipe == pipe && __atomic_load_n(&e->busy, __ATOMIC_ACQUIRE)) {
+            uint64_t dl = 0; clock_interval_to_deadline(2, kMillisecondScale, &dl);
+            IOLockSleepDeadline(gIopCopyAsLock, (event_t)&e->busy, dl, THREAD_UNINT);
+        }
+        IOLockUnlock(gIopCopyAsLock);
+    }
+}
+static void nvAccelIopCopyAsyncRun(void *p0, void *)
+{
+    NVIopCopyAsync *e = (NVIopCopyAsync *)p0;
+    const unsigned head = (unsigned)(e - gIopCopyAs);
+    NVDisplayPipe *pipe = e->pipe;
+    IOService *fb = e->fb;
+    IOSurface *s = e->s; e->s = nullptr;
+    uint64_t submitVbl = e->submitVbl;
+  again:
+    // Kernel thread_call runs in kernel_task: pure GPR movnti (allowSse=false) avoids #NM FPU traps completely.
+    nvAccelIopCopySurfaceNow(pipe, fb, head, s, submitVbl, false);
+    ((OSObject *)s)->release();
+    IOSurface *queued = nullptr;
+    uint64_t queuedVbl = 0;
+    if (gIopCopyAsLock) {
+        IOLockLock(gIopCopyAsLock);
+        queued = e->next; queuedVbl = e->nextVbl; e->next = nullptr;
+        if (!queued) {
+            __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
+            IOLockWakeup(gIopCopyAsLock, (event_t)&e->busy, false);
+        }
+        IOLockUnlock(gIopCopyAsLock);
+    } else {
+        __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
+    }
+    _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
+    if (queued) { s = queued; submitVbl = queuedVbl; goto again; }
+    fb->release();
+    pipe->release();
+}
+static bool nvAccelIopCopyAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, uint64_t submitVbl)
+{
+    NVIopCopyAsync *e = &gIopCopyAs[head];
+    if (!gIopCopyAsLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gIopCopyAsLock)) IOLockFree(l); }
+    if (!gIopCopyAsLock) return false;
+    IOLockLock(gIopCopyAsLock);
+    if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE)) {
+        if (e->pipe == pipe && e->fb == fb) {
+            IOSurface *old = e->next;
+            ((OSObject *)s)->retain();
+            e->next = s;
+            e->nextVbl = submitVbl;
+            IOLockUnlock(gIopCopyAsLock);
+            if (old) { OSAddAtomic64(1, &gCntIopAsyncCopyDrop); ((OSObject *)old)->release(); }
+            return true;
+        }
+        IOLockUnlock(gIopCopyAsLock);
+        return false;
+    }
+    if (!e->call) e->call = thread_call_allocate(nvAccelIopCopyAsyncRun, e);
+    if (!e->call) { IOLockUnlock(gIopCopyAsLock); return false; }
+    ((OSObject *)s)->retain();
+    pipe->retain();
+    fb->retain();
+    e->pipe = pipe; e->fb = fb; e->s = s; e->submitVbl = submitVbl; e->next = nullptr;
+    __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
+    IOLockUnlock(gIopCopyAsLock);
     thread_call_enter(e->call);
     return true;
 }
