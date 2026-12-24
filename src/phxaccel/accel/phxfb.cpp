@@ -57,9 +57,15 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_hdmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
             NULL, 0, phxfb_hdmi_sysctl, "I",
             "1 = spawn PhxHDMIHead (external 1080p60 HDMI head), 0 = terminate it");
 
+static int gDoubleBuf = 1;
+static SInt64 gDbFlips;
+SYSCTL_INT(_debug, OID_AUTO, phxfb_doublebuf, CTLFLAG_RW | CTLFLAG_LOCKED, &gDoubleBuf, 0,
+           "1 = DCN 3.1.4 hardware double-buffered BAR0 scanout flip, 0 = single-buffer copy");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_db_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbFlips, "DCN 3.1.4 double-buffered scanout flips");
+
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
-                                              &sysctl__debug_phxfb_hdmi };
+                                              &sysctl__debug_phxfb_hdmi, &sysctl__debug_phxfb_doublebuf, &sysctl__debug_phxfb_db_flips };
 
 // The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
 // GPU driver through ATIF (AFN7), and the firmware leaves the PWM on at full duty (period 4000, 12 bits). It is set as
@@ -91,6 +97,11 @@ private:
     // whole desktop lagged, 2026-10-20). This view comes out write-back although it asks for write-combined (frames
     // copied with plain stores stayed in the CPU cache: stripes), so the display pipe writes it with non-temporal stores.
     IOMemoryMap *fAliasMap = nullptr;
+    IOMemoryMap *fBackAliasMap = nullptr;
+    uint64_t fAliasFbPhys = 0, fAliasBarOff = 0, fAliasBarLen = 0, fPrimaryMcBase = 0;
+    uint32_t fFrontBuf = 0;
+    bool fDbTried = false;
+    static constexpr uint64_t kDbStride = 0x02000000ull; // 32 MiB back-buffer offset in 256 MiB BAR0
     IOMemoryMap *fMmio = nullptr;      // BAR5, for the backlight PWM
     IOService *fBacklight = nullptr;   // the brightness parameter handler, named "backlight"
     unsigned fAliasTries = 0;
@@ -352,6 +363,7 @@ public:
             backlightRead(&fBlSaved);
             if (!fBlSaved) fBlSaved = kBlMax;
             fBlDark = true;
+            flipHome();
             backlightWrite(0);
         } else {
             fBlDark = false;
@@ -601,10 +613,12 @@ public:
                 }
                 it->release();
             }
+            uint64_t barLen = 0;
             for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount(); i++) {
                 IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i);
                 if (dm && fBase >= dm->getPhysicalAddress() && fBase - dm->getPhysicalAddress() < dm->getLength()) {
                     barOff = fBase - dm->getPhysicalAddress();
+                    barLen = dm->getLength();
                     break;
                 }
             }
@@ -620,7 +634,12 @@ public:
                 for (uint64_t w = 0; w < words; w += step, n++) { const uint32_t x = a[w], y = b[w]; same += x == y; nz += y != 0; }
                 PFBLOG("alias: scan-out at BAR offset 0x%llx = system RAM 0x%llx: %u of %u samples match the BAR (%u non-zero)",
                        barOff, phys, same, n, nz);
-                if (same == n && nz) fAliasMap = m; else m->release();
+                if (same == n && nz) {
+                    fAliasMap = m;
+                    fAliasFbPhys = fbPhys;
+                    fAliasBarOff = barOff;
+                    fAliasBarLen = barLen;
+                } else m->release();
             } else {
                 PFBLOG("alias: carve-out 0x%llx, scan-out BAR offset 0x%llx: no system-RAM view, copying through the BAR", fbPhys, barOff);
             }
@@ -628,7 +647,64 @@ public:
         fAliasBusy = 0;
         return fAliasMap;
     }
+    void flipScanoutBuf(uint32_t idx) {
+        if (!fMmio || !fPrimaryMcBase) return;
+        const uint64_t mc = fPrimaryMcBase + (idx ? kDbStride : 0ull);
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        r[0x34c0 + 0x060b] = (uint32_t)(mc >> 32);
+        r[0x34c0 + 0x060a] = (uint32_t)mc;
+        fFrontBuf = idx & 1u;
+        OSAddAtomic64(1, &gDbFlips);
+    }
+    void flipHome() {
+        if (fFrontBuf != 0 && fMmio && fPrimaryMcBase) flipScanoutBuf(0);
+    }
+    IOMemoryMap *ensureBackAliasMap() {
+        if (fBackAliasMap || fDbTried) return fBackAliasMap;
+        if (!gDoubleBuf || !gAlias || !fMmio) return nullptr;
+        if (!aliasMap()) return nullptr;
+        fDbTried = true;
+        int nodb = 0;
+        if (PE_parse_boot_argn("-phxnodoublebuf", &nodb, sizeof(nodb))) { gDoubleBuf = 0; return nullptr; }
+        const uint64_t bytes = (uint64_t)fRowBytes * fHeight;
+        if (!fAliasFbPhys || fAliasBarLen < fAliasBarOff + 2 * kDbStride || bytes > kDbStride) return nullptr;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        const uint64_t mc = ((uint64_t)r[0x34c0 + 0x060b] << 32) | (uint64_t)r[0x34c0 + 0x060a];
+        if (!mc) return nullptr;
+        if (IODeviceMemory *dm = IODeviceMemory::withRange(fAliasFbPhys + fAliasBarOff + kDbStride, bytes)) {
+            fBackAliasMap = dm->map(kIOMapWriteCombineCache);
+            dm->release();
+        }
+        if (fBackAliasMap) {
+            fPrimaryMcBase = mc;
+            fFrontBuf = 0;
+            PFBLOG("doublebuf: DCN 3.1.4 BAR0 back scanout ready at +0x%llx (MC 0x%llx / 0x%llx, %llu MiB)",
+                   (unsigned long long)kDbStride, (unsigned long long)fPrimaryMcBase,
+                   (unsigned long long)(fPrimaryMcBase + kDbStride), (unsigned long long)(bytes >> 20));
+        }
+        return fBackAliasMap;
+    }
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override {
+        if (fn && fn->isEqualTo("phxGetBackScanout")) {
+            NVRMVramRequest *r = (NVRMVramRequest *)p1;
+            if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+            if (!gDoubleBuf) { flipHome(); return kIOReturnUnsupported; }
+            IOMemoryMap *backMap = ensureBackAliasMap();
+            if (!backMap || !fAliasMap) return kIOReturnUnsupported;
+            const uint32_t back = fFrontBuf ^ 1u;
+            r->kva = (void *)(back ? backMap : fAliasMap)->getVirtualAddress();
+            r->phys = fBase + (back ? kDbStride : 0ull);
+            r->actualSize = round_page_64((uint64_t)fRowBytes * fHeight);
+            r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
+            r->allocationCookie = back;
+            return kIOReturnSuccess;
+        }
+        if (fn && fn->isEqualTo("phxFlipScanout")) {
+            const uint32_t idx = (uint32_t)(uintptr_t)p1;
+            if (!gDoubleBuf || !fPrimaryMcBase) return kIOReturnUnsupported;
+            flipScanoutBuf(idx & 1u);
+            return kIOReturnSuccess;
+        }
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
             NVRMVramRequest *r = (NVRMVramRequest *)p1;
             if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
@@ -1219,6 +1295,8 @@ void PhxAMDFB::stop(IOService *provider)
     if (gAliasSysctl) { for (auto *o : kFbOids) sysctl_unregister_oid(o); gAliasSysctl = false; }
     if (fBacklight) { fBacklight->terminate(); OSSafeReleaseNULL(fBacklight); }
     if (fWakeGate) { if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fWakeGate); OSSafeReleaseNULL(fWakeGate); }
+    flipHome();
+    OSSafeReleaseNULL(fBackAliasMap);
     OSSafeReleaseNULL(fAliasMap);
     OSSafeReleaseNULL(fVa);
     poolFree();
