@@ -51,18 +51,19 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   BOOL _stex;
   uint64_t _resid;
   NSUInteger _usage;
-  NVMTLBuffer *_backBuf; NSUInteger _backOff, _backBPR;
+  NVMTLBuffer *_backBuf; NSUInteger _backOff, _backBPR; uint64_t _bufCheckedSeq;
 }
 - (nvk_image *)nvi;
 - (void *)nvview;
 - (void *)nvsampleview;
 - (void)nvmtlSurfaceIn;
+- (void)nvmtlSurfaceInForCB:(id)cb;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 @end
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
-  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
+  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; NSArray *_staticSamplers; BOOL _staticSamplersInit; NSArray *_embeddedPlan; BOOL _embeddedPlanInit; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);
 uint64_t nvmtl_resid_for_texture(id t);
@@ -114,7 +115,7 @@ extern id gNVMTLMainDevice;
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
   NSMutableDictionary *_userDictionary;
-  @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
+  @public nvk_cmdbuf _c; uint64_t _cbSeq; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
   NVMTLTexture *_present;
   NSMutableArray *_presentations;
   NSMutableArray *_handlers;
