@@ -991,9 +991,14 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key;
 static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
     if (!keep) { keep = [NSMutableDictionary new]; objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    // Each entry holds the surface once, and a surface can have several (one per plane, format or size): it is only ours
+    // when its retain count is no more than its number of entries. With "<= 1" a video frame's luma and chroma entries
+    // kept each other alive for good, and WindowServer pinned every decoded surface it ever showed (2026-12-26).
+    NSCountedSet *held = [NSCountedSet new];
+    for (NVMTLTexture *b in keep.objectEnumerator) if (b->_surf) [held addObject:[NSValue valueWithPointer:b->_surf]];
     for (NSString *k in keep.allKeys) {
         NVMTLTexture *b = keep[k];
-        if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) [keep removeObjectForKey:k];
+        if (!b->_surf || CFGetRetainCount(b->_surf) <= (CFIndex)[held countForObject:[NSValue valueWithPointer:b->_surf]]) [keep removeObjectForKey:k];
     }
     keep[key] = t;
 }
