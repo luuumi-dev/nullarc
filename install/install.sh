@@ -6,6 +6,7 @@
 #   sudo ./install.sh --no-efi        do not touch OpenCore (PhxBringup must already be configured there)
 #   sudo ./install.sh --check         run the checks only, change nothing
 #   sudo ./install.sh --windowserver  same as the default (kept for compatibility)
+#   sudo ./install.sh --efi-esp diskXs1  choose the EFI partition when more than one has OpenCore
 #
 # The installer backs up OpenCore's config.plist and PhxBringup.kext under EFI/OC/Backups/nullarc-ng-<time>/,
 # copies PhxBringup.kext into EFI/OC/Kexts, adds the Kernel -> Add entry, the required boot-args,
@@ -21,6 +22,7 @@ PB=/usr/libexec/PlistBuddy
 PLUTIL=/usr/bin/plutil
 GUID=7C436110-AB2A-4BBB-A880-FE41995C9F82
 TS=$(date +%Y%m%d-%H%M%S)
+EFI_ESP_OVERRIDE=""
 
 FW="psp_13_0_4_toc.bin gc_11_0_1_pfp.bin gc_11_0_1_me.bin gc_11_0_1_mec.bin gc_11_0_1_mes_2.bin
     gc_11_0_1_mes1.bin gc_11_0_1_imu.bin gc_11_0_1_rlc.bin sdma_6_0_1.bin"
@@ -40,9 +42,11 @@ nullarc-ng installer
   sudo ./install.sh --no-efi        do not touch OpenCore (PhxBringup must already be configured there)
   sudo ./install.sh --check         run the checks only, change nothing
   sudo ./install.sh --windowserver  same as the default (kept for compatibility)
+  sudo ./install.sh --efi-esp diskXs1  choose the EFI partition when more than one has OpenCore
 
-Back up your EFI folder before the first install. The installer keeps its own backup of config.plist and
-PhxBringup.kext in EFI/OC/Backups/nullarc-ng-<time>/.
+The installer finds every EFI partition with an OpenCore config.plist. If there is more than one, it stops
+and asks for --efi-esp diskXs1 instead of guessing. Back up your EFI folder before the first install. The
+installer keeps its own backup of config.plist and PhxBringup.kext in EFI/OC/Backups/nullarc-ng-<time>/.
 EOF
 }
 
@@ -158,33 +162,58 @@ patch_oc_config() {
     return 0
 }
 
-find_efi() {
-    local root_dev store esp mount
-    EFI_VOL=""
-    EFI_MOUNTED_BY_US=0
-    root_dev=$(diskutil info / 2>/dev/null | awk -F': *' '/Part of Whole/ {print $2}' | head -1 || true)
-    [ -n "$root_dev" ] || return 1
-    store=$(diskutil apfs list "$root_dev" 2>/dev/null | grep -m1 'Physical Store' | grep -oE 'disk[0-9]+s[0-9]+' | head -1 || true)
-    [ -n "$store" ] || return 1
-    esp="${store%s*}s1"
-    EFI_ESP="$esp"
-    mount=$(diskutil info "$esp" 2>/dev/null | awk -F': *' '/Mount Point/ {print $2}' | head -1 || true)
-    if [ -z "$mount" ]; then
-        diskutil mount "$esp" >/dev/null 2>&1 || return 1
-        EFI_MOUNTED_BY_US=1
-        mount=$(diskutil info "$esp" 2>/dev/null | awk -F': *' '/Mount Point/ {print $2}' | head -1 || true)
+list_efi_candidates() {
+    if [ -n "$EFI_ESP_OVERRIDE" ]; then
+        printf '%s\n' "$EFI_ESP_OVERRIDE"
+        return
     fi
-    [ -n "$mount" ] || return 1
-    [ -f "$mount/EFI/OC/config.plist" ] || return 1
-    EFI_VOL="$mount"
-    return 0
+    {
+        diskutil list 2>/dev/null | awk '$2 == "EFI" {print $NF}'
+        local root_dev store
+        root_dev=$(diskutil info / 2>/dev/null | awk -F': *' '/Part of Whole/ {print $2}' | head -1 || true)
+        if [ -n "$root_dev" ]; then
+            store=$(diskutil apfs list "$root_dev" 2>/dev/null | grep -m1 'Physical Store' | grep -oE 'disk[0-9]+s[0-9]+' | head -1 || true)
+            if [ -n "$store" ]; then printf '%s\n' "${store%s*}s1"; fi
+        fi
+    } | awk 'NF && !seen[$0]++'
+}
+
+find_efi() {
+    local esp mount was_mounted count=0 chosen_esp="" chosen_mount=""
+    EFI_VOL=""; EFI_ESP=""; EFI_MATCHES=""
+    for esp in $(list_efi_candidates); do
+        mount=$(diskutil info "$esp" 2>/dev/null | awk -F': *' '/Mount Point/ {print $2}' | head -1 || true)
+        was_mounted=0
+        if [ -z "$mount" ]; then
+            diskutil mount "$esp" >/dev/null 2>&1 || continue
+            was_mounted=1
+            EFI_MOUNTED_LIST="$EFI_MOUNTED_LIST $esp"
+            mount=$(diskutil info "$esp" 2>/dev/null | awk -F': *' '/Mount Point/ {print $2}' | head -1 || true)
+        fi
+        if [ -n "$mount" ] && [ -f "$mount/EFI/OC/config.plist" ]; then
+            count=$((count + 1))
+            EFI_MATCHES="$EFI_MATCHES
+    $esp at $mount"
+            chosen_esp=$esp; chosen_mount=$mount
+        elif [ "$was_mounted" = 1 ]; then
+            diskutil unmount "$esp" >/dev/null 2>&1 || true
+        fi
+    done
+    if [ "$count" = 1 ]; then
+        EFI_ESP=$chosen_esp; EFI_VOL=$chosen_mount
+        return 0
+    elif [ "$count" -gt 1 ]; then
+        return 2
+    fi
+    return 1
 }
 
 cleanup() {
-    if [ "${EFI_MOUNTED_BY_US:-0}" = 1 ] && [ -n "${EFI_ESP:-}" ]; then
+    local esp
+    for esp in ${EFI_MOUNTED_LIST:-}; do
         sync
-        diskutil unmount "$EFI_ESP" >/dev/null 2>&1 || true
-    fi
+        diskutil unmount "$esp" >/dev/null 2>&1 || true
+    done
 }
 
 if [ "${NULLARC_INSTALL_LIBONLY:-0}" = 1 ]; then
@@ -192,19 +221,22 @@ if [ "${NULLARC_INSTALL_LIBONLY:-0}" = 1 ]; then
 fi
 
 WS=1; CHECK=0; EFI_MODE=auto
-for a in "$@"; do
-    case "$a" in
-        --windowserver) WS=1 ;;
-        --apps-only)    WS=0 ;;
-        --no-efi)       EFI_MODE=none ;;
-        --check)        CHECK=1 ;;
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --windowserver) WS=1; shift ;;
+        --apps-only)    WS=0; shift ;;
+        --no-efi)       EFI_MODE=none; shift ;;
+        --check)        CHECK=1; shift ;;
+        --efi-esp)
+            [ "$#" -ge 2 ] || die "--efi-esp needs a device such as disk0s1"
+            EFI_ESP_OVERRIDE=${2#/dev/}; shift 2 ;;
         -h|--help)      usage; exit 0 ;;
-        *) echo "unknown option $a (see --help)"; exit 2 ;;
+        *) echo "unknown option $1 (see --help)"; exit 2 ;;
     esac
 done
 
 FAILED=0
-EFI_VOL=""; EFI_ESP=""; CFG=""; EFI_BACKUP=""
+EFI_VOL=""; EFI_ESP=""; EFI_MATCHES=""; EFI_MOUNTED_LIST=""; CFG=""; EFI_BACKUP=""
 trap cleanup EXIT
 
 say "== checks"
@@ -263,11 +295,20 @@ if [ -e "$SRC/PhxGPU/nvmtl/libvulkan_radeon.dylib" ]; then
 fi
 
 if [ "$EFI_MODE" = auto ]; then
-    if find_efi; then
+    EFI_RC=0
+    find_efi || EFI_RC=$?
+    if [ "$EFI_RC" = 0 ]; then
         CFG="$EFI_VOL/EFI/OC/config.plist"
         ok "OpenCore EFI on $EFI_ESP at $EFI_VOL"
+    elif [ "$EFI_RC" = 2 ]; then
+        fail "several OpenCore EFI partitions found:$EFI_MATCHES"
+        warn "choose one with --efi-esp diskXs1 (or --no-efi to skip OpenCore)"
     else
-        fail "OpenCore EFI with EFI/OC/config.plist was not found on the boot disk"
+        if [ -n "$EFI_ESP_OVERRIDE" ]; then
+            fail "no EFI/OC/config.plist on $EFI_ESP_OVERRIDE"
+        else
+            fail "no OpenCore EFI with EFI/OC/config.plist was found on any EFI partition"
+        fi
     fi
 fi
 
@@ -449,7 +490,7 @@ if [ "$WS" = 1 ] && [ "$ARMED" = 1 ]; then
     say "  2. Reboot and wait up to two minutes for the GPU bring-up."
     say "  3. If macOS asks to allow the system extension/kext: open System Settings -> Privacy & Security, allow it,"
     say "     reboot again. If /Users/Shared/gpu/phxboot-off exists, run this installer once more."
-    say "  4. Verify: /var/log/phxboot.log ends with \"done\"; sysctl debug.nvaccel_iop_ok grows while the screen changes."
+    say "  4. Verify: /var/log/phxboot.log ends with \"done\"; sysctl debug.phxfb_published debug.phxfb_latched grow while the screen changes."
 else
     say "Installed. Reboot now; /var/log/phxboot.log should end with \"done\" once the GPU is up."
 fi

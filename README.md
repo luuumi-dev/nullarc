@@ -10,12 +10,12 @@ A Radeon 780M fork of [nullarc](https://github.com/luuumi-dev/nullarc/tree/e1bbe
 
 ## Release and one-command install
 
-`nullarc-ng-780M-kexts-x86_64.zip` is the complete x86_64 package: `PhxBringup.kext`, `PhxAccel.kext`, `NVMTLDriver.bundle` built from `src/nmplugin`, Mesa RADV with patches `0001`–`0009`, the Vulkan loader, ICD manifest, `nvrm610.conf`, all nine GPU firmware files, bring-up scripts, `phxctl`/`mesboot`, OpenCore samples and required-kexts list, licenses and the installer.
+`nullarc-ng-780M-v0.1.0-alpha-x86_64.zip` is the complete x86_64 package: `PhxBringup.kext`, `PhxAccel.kext`, `NVMTLDriver.bundle` built from `src/nmplugin`, Mesa RADV with patches `0001`–`0009`, the Vulkan loader, ICD manifest, `nvrm610.conf`, all nine GPU firmware files, bring-up scripts, `phxctl`/`mesboot`, OpenCore samples and required-kexts list, licenses and the installer.
 
 Requirements: macOS Tahoe 26 booting with OpenCore on a Radeon 780M/760M/740M (PCI 1002:15bf/15c8/1900/164e), with Lilu, VirtualSMC and AMFIPass already working. **Back up your EFI folder first.**
 
 ```sh
-unzip nullarc-ng-780M-kexts-x86_64.zip
+unzip nullarc-ng-780M-v0.1.0-alpha-x86_64.zip
 cd nullarc-ng
 sudo ./install.sh --check   # optional: checks only, changes nothing
 sudo ./install.sh           # installs EFI + system files; desktop composites on the 780M
@@ -23,9 +23,9 @@ sudo ./install.sh           # installs EFI + system files; desktop composites on
 
 The installer mounts the EFI partition, copies `PhxBringup.kext`, patches `config.plist` (Kernel → Add, required boot-args, `csr-active-config 7F080000`, `SecureBootModel Disabled`) with a full backup, installs the GPU firmware and boot scripts, builds `PhxAccel.kext` into the Auxiliary kernel collection, installs the Metal plugin and RADV, and arms `nvram phxfb-boot=1` for WindowServer.
 
-**Before rebooting, enable automatic login** (System Settings → Users & Groups): the GPU login window can be black. If macOS asks to allow the kext, open System Settings → Privacy & Security, allow it and reboot again. Check `/var/log/phxboot.log` ends with `done` and `sysctl debug.nvaccel_iop_ok` grows while the screen changes.
+**Before rebooting, enable automatic login** (System Settings → Users & Groups): the GPU login window can be black. If macOS asks to allow the kext, open System Settings → Privacy & Security, allow it and reboot again. Check `/var/log/phxboot.log` ends with `done` and `sysctl debug.phxfb_published debug.phxfb_latched` grow while the screen changes. On the GPU copy path `debug.nvaccel_iop_ok` can stay flat.
 
-`--apps-only` keeps WindowServer on the firmware framebuffer (Metal in apps only); `--no-efi` skips OpenCore. Full instructions: [English](docs/INSTALL.md) · [Русский](docs/INSTALL_RU.md). Remove with `sudo ./uninstall.sh`.
+`--apps-only` keeps WindowServer on the firmware framebuffer (Metal in apps only); `--no-efi` skips OpenCore; `--efi-esp diskXs1` selects the OpenCore EFI when several EFI partitions exist. Full instructions: [English](docs/INSTALL.md) · [Русский](docs/INSTALL_RU.md). Remove with `sudo ./uninstall.sh`.
 
 > `amfi=0x80` disables library validation system-wide: FairPlay video (Apple TV+, Netflix in Safari) stops working and some apps may refuse to run. The package does not include Lilu, VirtualSMC or AMFIPass. System sleep / S4 hibernation and hardware VCN decode are not working yet.
 
@@ -52,7 +52,7 @@ Upstream reports 116–120 FPS on the Firebat U6C at 2560×1600. We measured 119
 - **All 28 findings of the 780M-Audit closed** (8 Metal, 7 memory, 6 display, 6 power, 1 video): visible VRAM exhaustion, WebKit/Safari black tiles (`pendingUnmaps`, `doBoFree` Busy, scan-out memory-type/handle collision), 10-bit freeze, `VkImage` park/reuse (64 entries / 64 MiB), scheduler-friendly waits, BO/VA lifetime, deferred frees, upload and timeline reservation, command-buffer init failures.
 - **Mesa fixes ready for upstream.** Patches `0001`–`0009` in `mesa-patches-phoenix/`; generic Darwin/RADV fixes isolated in the clean PR branch `pr/darwin-radv-lifetime-fixes` (BO lifetime and EBUSY frees, VA reuse, transactional uploads, failure-safe command buffers, honest VCN caps).
 - **VCN 4.x host-checked V2–V5 framework.** Versioned video ABI (selectors 40–43), profile/firmware plans with SHA-256 checks and non-overlapping memory placement, async engine state machine with 64-bit fences, NV12/P010 validation, `SessionQueue` semantics and `tools/vcnprobe`. Hardware VCN is deliberately **not claimed**: caps stay zero until a real self-test passes.
-- **Verification.** `make -B test-offline`: **PASS** — **114 Python tests across 23 suites, 23 C++ test binaries, 225 profile/mode/scenario matrix rows**. `python3 tools/phxctl/verify_audit_fixes.py`: **ALL PASS**.
+- **Verification.** `make -B test-offline`: **PASS** — **115 Python tests across 23 suites, 23 C++ test binaries, 225 profile/mode/scenario matrix rows**. `python3 tools/phxctl/verify_audit_fixes.py`: **ALL PASS**.
 
 ## Still ahead
 

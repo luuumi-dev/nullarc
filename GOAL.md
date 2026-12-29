@@ -53,7 +53,7 @@
 - [x] Двухбуферный carve-out в display arena: кадры копируются на GPU сырыми
       **PM4 DMA_DATA** через `nvmtl_cpdma.c`, без RADV-сабмитов на пути кадра.
       В живом прогоне: ~60 копий/с, среднее **1.27–1.30 мс** на кадр 2880×1800
-      (20.7 МБ), `flips_err 0`, `phxfb_latched` растёт, `nvaccel_iop_ok` растёт.
+      (20.7 МБ), `flips_err 0`, `phxfb_published` и `phxfb_latched` растут (`nvaccel_iop_ok` на GPU-пути может стоять).
 - [x] Сверка ID поверхности с display pipe, кэш импорта исходных страниц, ожидание
       латча флипа, самопроверка DMA-окон, heartbeat/deadline-рукопожатие и
       автоматический откат на CPU-путь при ошибке.
@@ -137,20 +137,23 @@
 
 ### 7. Проверки, стабильная точка и релиз
 
-- [x] `make -B test-offline`: **PASS** — **114 Python-тестов в 23 наборах,
+- [x] `make -B test-offline`: **PASS** — **115 Python-тестов в 23 наборах,
       23 C++ тестовых бинаря, 225 строк матрицы profile/mode/scenario**.
 - [x] `python3 tools/phxctl/verify_audit_fixes.py`: **ALL PASS**.
 - [x] Стабильная точка `ce84aa5`, тег `stable-2026-12-18` (61 файл, +4657/−429).
 - [x] Репозиторий `nullarc-ng` создан как форк `luuumi-dev/nullarc@e1bbe9d0`;
       в нём исходники, дампы Lenovo 83D3, лицензии и этот GOAL.
-- [x] Готов полный релизный пакет `nullarc-ng-780M-kexts-x86_64.zip`: два кекса,
+- [x] Готов полный релизный пакет `nullarc-ng-780M-v0.1.0-alpha-x86_64.zip`: два кекса,
       `NVMTLDriver.bundle` (наш плагин + upstream air-runtime/translate),
       подписанная наша RADV, Vulkan loader, ICD, `nvrm610.conf`, 9 прошивок,
       скрипты, `phxctl`/`mesboot`, образцы OpenCore, лицензии и установщик.
-- [x] Установка в одну команду: `install.sh` сам копирует `PhxBringup.kext` в EFI,
-      патчит `config.plist` (Kernel→Add, boot-args, csr-active-config, SecureBootModel)
-      с бэкапом, ставит систему/AuxKC/плагин/RADV, взводит `nvram phxfb-boot=1`;
-      `uninstall.sh` убирает систему и запись в OpenCore с бэкапом.
+- [x] Установка в одну команду: `install.sh` находит все EFI-разделы с OpenCore
+      (отдельный диск с OpenCore тоже; при нескольких просит `--efi-esp diskXs1`),
+      копирует `PhxBringup.kext`, патчит `config.plist` (Kernel→Add, boot-args,
+      csr-active-config, SecureBootModel) с бэкапом, ставит систему/AuxKC/плагин/RADV,
+      взводит `nvram phxfb-boot=1`; `uninstall.sh` убирает систему и запись в OpenCore
+      с бэкапом, пересобирает AuxKC без потери сторонних кекстов и сохраняет
+      `/Users/Shared/gpu/backup` и пользовательские файлы.
 
 ## Что требует подтверждения на железе
 

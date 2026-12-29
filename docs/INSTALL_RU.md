@@ -12,14 +12,14 @@ nullarc-ng — экспериментальная альфа-версия, он�
 | Видеокарта | AMD Radeon 780M, 760M или 740M (Phoenix/Hawk Point; PCI 1002:15bf, 15c8, 1900, 164e). Проверено на Lenovo IdeaPad Pro 5 83D3 (Ryzen 7 8845H, OLED 2880×1800 120 Гц, macOS Tahoe 26.7.1). |
 | macOS | Tahoe 26, установлена и загружается через OpenCore. |
 | OpenCore | Рабочая сборка для вашей машины: как минимум Lilu, VirtualSMC и AMFIPass, остальные кексты — из `EFI/OC/REQUIRED_KEXTS.md`. Не используйте серийники из `EFI/OC/Sample.plist`. |
-| Пакет | `nullarc-ng-780M-kexts-x86_64.zip` (релиз nullarc-ng), распакованный. Внутри весь стек, прошивки, инструменты и этот установщик. |
+| Пакет | `nullarc-ng-780M-v0.1.0-alpha-x86_64.zip` (релиз nullarc-ng v0.1.0-alpha), распакованный. Внутри весь стек, прошивки, инструменты и этот установщик. |
 
 ## 1. Установка
 
 В Терминале, в распакованной папке:
 
 ```sh
-unzip nullarc-ng-780M-kexts-x86_64.zip
+unzip nullarc-ng-780M-v0.1.0-alpha-x86_64.zip
 cd nullarc-ng
 sudo ./install.sh --check   # необязательно: только проверки, ничего не меняет
 sudo ./install.sh           # установить всё; WindowServer рисует рабочий стол на GPU
@@ -27,8 +27,10 @@ sudo ./install.sh           # установить всё; WindowServer рису
 
 Запуск без ключей — полная установка в одно действие:
 
-1. **OpenCore** — монтирует EFI-раздел загрузочного диска и сохраняет копию `config.plist` и текущего
-   `PhxBringup.kext` в `EFI/OC/Backups/nullarc-ng-<время>/`. Копирует `PhxBringup.kext` в
+1. **OpenCore** — обходит все EFI-разделы (поэтому отдельный диск с OpenCore тоже находится), выбирает
+   раздел с `EFI/OC/config.plist` и сохраняет копию `config.plist` и текущего `PhxBringup.kext` в
+   `EFI/OC/Backups/nullarc-ng-<время>/`. Если OpenCore найден на нескольких EFI, установщик
+   останавливается и просит `--efi-esp diskXs1`, а не угадывает. Копирует `PhxBringup.kext` в
    `EFI/OC/Kexts/`, добавляет (или обновляет) запись в **Kernel → Add**, дополняет `boot-args` нужными
    параметрами `amfi=0x80 amfi_get_out_of_my_way=0x1 -amfipassbeta phxdebug=1`, ставит
    `csr-active-config` = `7F080000` (и добавляет оба ключа в **NVRAM → Delete**) и
@@ -63,6 +65,7 @@ sudo ./install.sh           # установить всё; WindowServer рису
 | `--apps-only` | Системная часть ставится так же, но WindowServer остаётся на фреймбуфере прошивки; Metal-приложения получают GPU. Удобно, если не хотите автоматический вход и риск чёрного экрана входа. |
 | `--no-efi` | Не трогать OpenCore; `PhxBringup` уже должен быть в `EFI/OC/Kexts` и настроен в OpenCore (boot-args и SIP). |
 | `--check` | Проверить пакет, ОС, GPU, подписи и текущее состояние OpenCore; ничего не менять. |
+| `--efi-esp diskXs1` | Использовать этот EFI-раздел, если `EFI/OC/config.plist` найден на нескольких (например `disk0s1`). |
 
 ## 2. Первая загрузка
 
@@ -75,10 +78,12 @@ sudo ./install.sh           # установить всё; WindowServer рису
 ```sh
 tail -n 5 /var/log/phxboot.log                 # должен заканчиваться "done"
 ioreg -l | grep phx-build                      # PhxBringup подключён (build N)
-sysctl debug.nvaccel_iop_ok                    # растёт, пока меняется картинка
+sysctl debug.phxfb_published debug.phxfb_latched  # растут, пока меняется картинка
 ```
 
-В «Информации о системе → Графика/Мониторы» должны быть **AMD Radeon 780M** и **Metal Support: Metal 3**.
+На пути GPU-копирования `debug.nvaccel_iop_ok` может стоять на месте; счётчики показа кадров —
+`debug.phxfb_published` и `debug.phxfb_latched`, они растут, пока меняется картинка. В «Информации о
+системе → Графика/Мониторы» должны быть **AMD Radeon 780M** и **Metal Support: Metal 3**.
 Когда новый вид эффекта появляется впервые, его шейдер переводится и компилируется: один раз будет пауза
 1–3 секунды, дальше он берётся из кэша на диске.
 
@@ -127,13 +132,20 @@ EFI-бэкап, заменит кексы, плагин, RADV и инструм�
 ## Удаление
 
 ```sh
-sudo ./uninstall.sh              # системные файлы + запись и кекс PhxBringup в OpenCore (с бэкапом)
-sudo ./uninstall.sh --keep-efi   # только системные файлы; OpenCore почистить вручную
+sudo ./uninstall.sh                    # системные файлы + запись и кекс PhxBringup в OpenCore (с бэкапом)
+sudo ./uninstall.sh --keep-efi         # только системные файлы; OpenCore почистить вручную
+sudo ./uninstall.sh --efi-esp diskXs1  # выбрать EFI с OpenCore, если их несколько
 ```
 
 Перед удалением записи и папки установщик сохранит `config.plist` и `PhxBringup.kext` в
 `EFI/OC/Backups/nullarc-ng-uninstall-<время>/`. `boot-args`, `csr-active-config` и `SecureBootModel` он не
-меняет — уберите или верните их в OpenCore сами, если они больше ничему не нужны. После удаления перезагрузитесь.
+меняет — уберите или верните их в OpenCore сами, если они больше ничему не нужны.
+
+Вспомогательная коллекция кекстов (Aux KC) пересобирается без `PhxAccel`, но со всеми остальными
+находившимися в ней бандлами: целиком она не удаляется. Если безопасную пересборку проверить не удалось,
+старая коллекция сохраняется, а удалятор останавливается с сообщением. В `/Users/Shared/gpu` удаляются только
+поставленные скрипты, инструменты, прошивки и файлы состояния; `/Users/Shared/gpu/backup` и прочие ваши файлы
+там остаются. После удаления перезагрузитесь.
 
 ## Что не входит в nullarc-ng
 

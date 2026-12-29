@@ -149,7 +149,7 @@ chmod 755 "$P"/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver \
           "$P"/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/air-runtime/*.dylib
 
 cat > "$P/README.txt" <<'EOF'
-nullarc-ng — AMD Radeon 780M driver stack for macOS Tahoe
+nullarc-ng v0.1.0-alpha — AMD Radeon 780M driver stack for macOS Tahoe
 
 This is the complete x86_64 package: PhxBringup.kext, PhxAccel.kext, NVMTLDriver.bundle,
 Mesa RADV with patches 0001-0009, Vulkan loader, ICD manifest, nvrm610.conf, nine GPU
@@ -158,7 +158,9 @@ firmware files, bring-up scripts, phxctl/mesboot, OpenCore samples, licenses and
   INSTALL.md / INSTALL_RU.md   how to install, check, update and remove it
   sudo ./install.sh --check    check the package and current system (changes nothing)
   sudo ./install.sh            install everything, including OpenCore and WindowServer on the GPU
-  sudo ./uninstall.sh          remove system files and the OpenCore entry/kext (with backup)
+  sudo ./install.sh --efi-esp diskXs1  pick the OpenCore EFI if several EFI partitions exist
+  sudo ./uninstall.sh          remove system files and the OpenCore entry/kext (with backup;
+                               keeps /Users/Shared/gpu/backup and other user files)
 
 Back up your EFI folder first. Enable automatic login before the first reboot if the
 installer arms WindowServer on the GPU (the GPU login window can be black).
@@ -187,7 +189,7 @@ PLUGIN_SHA=$(shasum -a 256 "$P/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDri
 MESA_SHA=$(shasum -a 256 "$P/PhxGPU/nvmtl/libvulkan_radeon.dylib" | awk '{print $1}')
 LOADER_SHA=$(shasum -a 256 "$P/PhxGPU/nvmtl/$LOADER_NAME" | awk '{print $1}')
 cat > "$P/BUILD.txt" <<EOF
-nullarc-ng | AMD Radeon 780M | complete experimental x86_64 package
+nullarc-ng v0.1.0-alpha | AMD Radeon 780M | complete experimental x86_64 package
 Built (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)
 Source: nullarc-ng commit $COMMIT (dirty files: $DIRTY)
 PhxBringup: UUID ${BR_UUID:-unknown}
@@ -206,7 +208,7 @@ EOF
 ( cd "$P" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort | \
     while IFS= read -r f; do shasum -a 256 "$f"; done > SHA256SUMS )
 
-OUT_ZIP="$OUT_DIR/nullarc-ng-780M-kexts-x86_64.zip"
+OUT_ZIP="$OUT_DIR/nullarc-ng-780M-v0.1.0-alpha-x86_64.zip"
 rm -f "$OUT_ZIP" "$OUT_ZIP.sha256"
 ( cd "$TMP" && ditto -c -k --sequesterRsrc --keepParent "$P" "$OUT_ZIP" )
 ( cd "$OUT_DIR" && shasum -a 256 "$(basename "$OUT_ZIP")" > "$(basename "$OUT_ZIP").sha256" )

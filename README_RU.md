@@ -10,12 +10,12 @@
 
 ## Релиз и установка одной командой
 
-`nullarc-ng-780M-kexts-x86_64.zip` — полный пакет для x86_64: `PhxBringup.kext`, `PhxAccel.kext`, собранный из `src/nmplugin` `NVMTLDriver.bundle`, Mesa RADV с патчами `0001`–`0009`, загрузчик Vulkan, ICD-манифест, `nvrm610.conf`, все девять прошивок GPU, скрипты запуска, `phxctl`/`mesboot`, образцы OpenCore и список обязательных кекстов, лицензии и установщик.
+`nullarc-ng-780M-v0.1.0-alpha-x86_64.zip` — полный пакет для x86_64: `PhxBringup.kext`, `PhxAccel.kext`, собранный из `src/nmplugin` `NVMTLDriver.bundle`, Mesa RADV с патчами `0001`–`0009`, загрузчик Vulkan, ICD-манифест, `nvrm610.conf`, все девять прошивок GPU, скрипты запуска, `phxctl`/`mesboot`, образцы OpenCore и список обязательных кекстов, лицензии и установщик.
 
 Нужны: macOS Tahoe 26, загружающаяся через OpenCore, Radeon 780M/760M/740M (PCI 1002:15bf/15c8/1900/164e) и уже работающие Lilu, VirtualSMC и AMFIPass. **Сначала сохраните копию папки EFI.**
 
 ```sh
-unzip nullarc-ng-780M-kexts-x86_64.zip
+unzip nullarc-ng-780M-v0.1.0-alpha-x86_64.zip
 cd nullarc-ng
 sudo ./install.sh --check   # необязательно: только проверки, ничего не меняет
 sudo ./install.sh           # ставит EFI и систему; рабочий стол рисует 780M
@@ -23,9 +23,9 @@ sudo ./install.sh           # ставит EFI и систему; рабочий
 
 Установщик монтирует EFI-раздел, копирует `PhxBringup.kext`, правит `config.plist` (Kernel → Add, нужные boot-args, `csr-active-config 7F080000`, `SecureBootModel Disabled`) с полным бэкапом, ставит прошивки GPU и скрипты запуска, собирает `PhxAccel.kext` в Auxiliary kernel collection, ставит плагин Metal и RADV и взводит `nvram phxfb-boot=1` для WindowServer.
 
-**Перед перезагрузкой включите автоматический вход** (Системные настройки → Пользователи и группы): окно входа на GPU может оказаться чёрным. Если macOS попросит разрешить кекс, откройте Системные настройки → Конфиденциальность и безопасность, разрешите и перезагрузитесь ещё раз. Проверьте, что `/var/log/phxboot.log` заканчивается `done`, а `sysctl debug.nvaccel_iop_ok` растёт, пока меняется картинка.
+**Перед перезагрузкой включите автоматический вход** (Системные настройки → Пользователи и группы): окно входа на GPU может оказаться чёрным. Если macOS попросит разрешить кекс, откройте Системные настройки → Конфиденциальность и безопасность, разрешите и перезагрузитесь ещё раз. Проверьте, что `/var/log/phxboot.log` заканчивается `done`, а `sysctl debug.phxfb_published debug.phxfb_latched` растут, пока меняется картинка. На пути GPU-копирования `debug.nvaccel_iop_ok` может стоять на месте.
 
-`--apps-only` оставляет WindowServer на фреймбуфере прошивки (Metal только в приложениях); `--no-efi` не трогает OpenCore. Подробно: [English](docs/INSTALL.md) · [Русский](docs/INSTALL_RU.md). Удаление: `sudo ./uninstall.sh`.
+`--apps-only` оставляет WindowServer на фреймбуфере прошивки (Metal только в приложениях); `--no-efi` не трогает OpenCore; `--efi-esp diskXs1` выбирает EFI с OpenCore, если EFI-разделов с OpenCore несколько. Подробно: [English](docs/INSTALL.md) · [Русский](docs/INSTALL_RU.md). Удаление: `sudo ./uninstall.sh`.
 
 > `amfi=0x80` отключает проверку библиотек во всей системе: видео с FairPlay (Apple TV+, Netflix в Safari) перестаёт работать, а некоторые приложения могут не запуститься. В пакет не входят Lilu, VirtualSMC и AMFIPass. Системный сон / S4-гибернация и аппаратное декодирование VCN пока не работают.
 
@@ -52,7 +52,7 @@ sudo ./install.sh           # ставит EFI и систему; рабочий
 - **Закрыты все 28 пунктов 780M-Audit** (8 Metal, 7 memory, 6 display, 6 power, 1 video): исчерпание visible VRAM, чёрные плитки WebKit/Safari (`pendingUnmaps`, `doBoFree` Busy, коллизия memory type scan-out и BO-handle), зависание на 10-битном `l10r`, park/reuse `VkImage` (64 слота / 64 МиБ), дружественный планировщику сон, время жизни BO/VA, отложенные free, upload и резерв timeline, падения инициализации command buffer.
 - **Правки Mesa готовы к upstream.** Патчи `0001`–`0009` в `mesa-patches-phoenix/`; общие Darwin/RADV-фиксы вынесены в чистую ветку для PR `pr/darwin-radv-lifetime-fixes` (время жизни BO и EBUSY-free, переиспользование VA, транзакционные uploads, безопасное создание command buffer, честные VCN caps).
 - **Хост-проверяемый каркас VCN 4.x V2–V5.** Версионированный видео-ABI (селекторы 40–43), профили/планы прошивок с проверкой SHA-256 и непересекающимся размещением памяти, асинхронная машина состояний с 64-битными fence, проверка NV12/P010, семантика `SessionQueue` и `tools/vcnprobe`. Аппаратный VCN честно **не заявлен**: caps остаются нулевыми, пока не пройдёт реальная самопроверка.
-- **Проверки.** `make -B test-offline`: **PASS** — **114 Python-тестов в 23 наборах, 23 C++ тестовых бинаря, 225 строк матрицы profile/mode/scenario**. `python3 tools/phxctl/verify_audit_fixes.py`: **ALL PASS**.
+- **Проверки.** `make -B test-offline`: **PASS** — **115 Python-тестов в 23 наборах, 23 C++ тестовых бинаря, 225 строк матрицы profile/mode/scenario**. `python3 tools/phxctl/verify_audit_fixes.py`: **ALL PASS**.
 
 ## Что ещё впереди
 
