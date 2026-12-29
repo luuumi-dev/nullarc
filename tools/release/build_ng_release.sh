@@ -209,7 +209,8 @@ EOF
 OUT_ZIP="$OUT_DIR/nullarc-ng-780M-kexts-x86_64.zip"
 rm -f "$OUT_ZIP" "$OUT_ZIP.sha256"
 ( cd "$TMP" && ditto -c -k --sequesterRsrc --keepParent "$P" "$OUT_ZIP" )
-shasum -a 256 "$OUT_ZIP" > "$OUT_ZIP.sha256"
+( cd "$OUT_DIR" && shasum -a 256 "$(basename "$OUT_ZIP")" > "$(basename "$OUT_ZIP").sha256" )
+chmod 644 "$OUT_ZIP" "$OUT_ZIP.sha256"
 
 # quick offline sanity of the produced archive
 mkdir -p "$TMP/verify"
