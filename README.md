@@ -65,10 +65,11 @@ Upstream reports 116–120 FPS on the Firebat U6C at 2560×1600. We measured 119
 
 ```sh
 make -B test-offline
+# Optional audit requires the Phoenix-patched Mesa source tree in ../mesa-phoenix
 python3 tools/phxctl/verify_audit_fixes.py
 
-cd src/phxaccel && sh build.sh /path/to/MacKernelSDK
-cd src/phxbringup && sh build.sh /path/to/MacKernelSDK
+(cd src/phxaccel && sh build.sh /path/to/MacKernelSDK)
+(cd src/phxbringup && sh build.sh /path/to/MacKernelSDK)
 ```
 
 Current status and roadmap: [GOAL.md](GOAL.md). Audit notes: [docs/AUDIT_FIXES_20261217.md](docs/AUDIT_FIXES_20261217.md). Installation: [docs/INSTALL.md](docs/INSTALL.md) · [docs/INSTALL_RU.md](docs/INSTALL_RU.md).

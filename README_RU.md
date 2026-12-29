@@ -65,10 +65,11 @@ sudo ./install.sh           # ставит EFI и систему; рабочий
 
 ```sh
 make -B test-offline
+# Дополнительный аудит требует дерева Mesa с патчами Phoenix в ../mesa-phoenix
 python3 tools/phxctl/verify_audit_fixes.py
 
-cd src/phxaccel && sh build.sh /path/to/MacKernelSDK
-cd src/phxbringup && sh build.sh /path/to/MacKernelSDK
+(cd src/phxaccel && sh build.sh /path/to/MacKernelSDK)
+(cd src/phxbringup && sh build.sh /path/to/MacKernelSDK)
 ```
 
 Текущий статус и план: [GOAL.md](GOAL.md). Аудит: [docs/AUDIT_FIXES_20261217.md](docs/AUDIT_FIXES_20261217.md). Установка: [docs/INSTALL.md](docs/INSTALL.md) · [docs/INSTALL_RU.md](docs/INSTALL_RU.md).
