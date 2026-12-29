@@ -28,7 +28,7 @@ apps_only() { printf '# phxboot: Metal for the built-in test tools only\n' > $AL
 # iconservicesagent was denied once too, for flat yellow/green icons; that was the plugin's storage-texture aliasing
 # (fixed 2026-10-21).
 DENY="mediaanalysisd photoanalysisd Spotlight"
-all_apps() { { printf '# phxboot: Metal for every app%s\n' "$1"; for d in $DENY; do printf -- '-%s\n' $d; done
+all_apps() { { printf '# phxboot: Metal for every app%s\n' "$1"; for d in $DENY; do printf -- '-%s\n' "$d"; done
                printf '*\n'; [ -z "$2" ] || printf '%s\n' "$2"; } > $ALLOW; }
 # PhxAMDFB without the arming leaves the panel black: give up on M2 (until $G/phxboot-m2 is put back) and reboot into
 # the firmware framebuffer
