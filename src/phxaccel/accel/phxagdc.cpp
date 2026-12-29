@@ -35,7 +35,11 @@ static_assert(sizeof(PhxAGDCVendorInfo) == 0x2c, "AGDCVendorInfo_t is 0x2c");
 static_assert(sizeof(PhxAGDCGPUCapability) == 0xdc, "AGDCGPUCapability_t is 0xdc");
 
 static IOService *gPci = nullptr, *gFB = nullptr;   // held while the service is up
-extern IOService *gPhxHDMI;
+// The second (HDMI) port belongs to a different tree. Importing it as a symbol made kmutil refuse to publish AuxKC at
+// all ("Failed to bind '_gPhxHDMI' ... could not find a kext which exports this symbol"), because PhxBringup is injected
+// by OpenCore from EFI and is not part of the collection kmutil links against. This build has one framebuffer, so the
+// port is null and the AGDC code takes its single-port path.
+static IOService *gPhxHDMI = nullptr;
 static SInt64 gCmds = 0, gRefused = 0, gFbReplies = 0, gK5 = 0;
 static int gLastRefused = 0, gLogged = 0;
 

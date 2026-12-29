@@ -12,6 +12,9 @@ def main():
     source = (ROOT / "src/phxaccel/accel/phxfb.cpp").read_text()
     template = (ROOT / "tests/upstream34_panel_callbacks.cpp").read_text()
     for marker, signature in {
+        "// ACTUAL_SAMPLE_REFRESH_METHOD": "uint32_t sampleRefresh(volatile uint32_t *r, uint32_t *frames, uint64_t *ns)",
+        "// ACTUAL_DUMP_OTG_METHOD": "void dumpOtg(volatile uint32_t *r, const char *why)",
+        "// ACTUAL_TRY_HIGH_REFRESH_METHOD": "bool tryHighRefresh(volatile uint32_t *r, uint32_t mhz)",
         "// ACTUAL_REFRESH_METHOD": "void measureRefresh()",
         "// ACTUAL_TIMING_METHOD": "IOReturn getTimingInfoForDisplayMode(",
     }.items():

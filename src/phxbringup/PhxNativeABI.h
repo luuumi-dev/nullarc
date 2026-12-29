@@ -14,10 +14,11 @@
 
 #include <stdint.h>
 #include "../amd/phx_topology.h"
+#include "../phxvideo/PhxVideoABI.h"
 
 #define PHXN_UC_TYPE      0x4E34384Eu   /* 'N48N' */
 #define PHXN_ABI_VERSION  1u
-#define PHXN_ABI_MINOR    12u           /* minor the RADV build expects in Hello / info.reserved[2] */
+#define PHXN_ABI_MINOR    13u           /* minor the RADV build expects in Hello / info.reserved[2] */
 #define PHXN_HELLO_F_MINOR (1u << 8)
 #define PHXN_MAX_IBS      64u
 #define PHXN_MAX_BOS      4096u         /* handles 1..4095 */
@@ -41,6 +42,9 @@ enum {
     PHXN_SEL_SURF_GPU_MARK = 22,   /* in: [0] IOSurface id [1] 1 pending, 0 ready -> out [0] the accelerator's answer (0 taken):
                                       WindowServer's composite marks, handed to PhxAccel's NMXAccel (nvSurfVram) */
     PHXN_SEL_BOIMPORTHOST = 21,    /* ABI 1.9: in [0] host VA [1] size [2] flags 0 [3] GPU VA 0 -> out [0] handle [1] size [2] 0 [3] bits */
+    PHXN_SEL_BOIMPORTPHYS = 23,    /* ABI 1.13: in [0] physical address [1] size [2] flags 0 [3] GPU VA 0 -> out [0] handle [1] size [2] 0 [3] bits.
+                                      A BO over pages the caller names by physical address (the scan-out carve-out): a host import of the
+                                      same pages resolves to their BAR window, which is not the memory the display engine scans. */
     /* Phoenix-only debug selectors: root, and only with the boot-arg phxdebug=1. */
     PHXN_SEL_DBG_SMU   = 100,  /* in: [0] SMU 13.0.4 message id (allow-list) [1] argument   out: [0] response [1] argument register after */
     PHXN_SEL_DBG_PSP_RING = 101, /* in: [0] op (1 create KM ring, 2 destroy, 3 status) [1] VRAM byte offset (create)
@@ -146,6 +150,7 @@ enum {
 #define PHXN_INFO_HUNG         (1u << 0)
 #define PHXN_INFO_S1B_POSITIVE (1u << 1)
 #define PHXN_INFO_NATIVE_BOOT  (1u << 2)
+#define PHXN_INFO_VIDEO        (1u << 3)   /* 780M-Audit V3: set only once QueryVideoCaps reports a verified engine */
 
 /* BoCreate scalar out [3] */
 #define PHXN_PLACED_CPU_MAPPABLE (1u << 0)
@@ -173,6 +178,8 @@ enum {
 #define PHX_AMDGPU_CTX_OP_QUERY_STATE2 4u
 #define PHX_AMDGPU_HW_IP_GFX 0u
 #define PHX_AMDGPU_HW_IP_COMPUTE 1u
+#define PHX_AMDGPU_HW_IP_VCN_DEC 6u
+#define PHX_AMDGPU_HW_IP_VCN_ENC 7u
 #define PHX_AMDGPU_IB_FLAG_CE                     (1u << 0)
 #define PHX_AMDGPU_IB_FLAG_PREAMBLE               (1u << 1)
 #define PHX_AMDGPU_IB_FLAG_PREEMPT                (1u << 2)

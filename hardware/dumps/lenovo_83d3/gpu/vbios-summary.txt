@@ -1,0 +1,6 @@
+VFCT PCI 63:00.0 1002:1900 subsystem 0000:0000
+VFCT VBIOS 16896 bytes, SHA-256 42ae62747c6834cba5558e0ff9b1b47070e7cb1135f5dd8905db6f42fd42530e
+Driver VBIOS byte-for-byte match: True
+ATOM ROM header at 0x0194, revision 2.3
+Master command revision 2.1, 79 slots at 0x39b0
+Master data revision 2.1, 35 slots at 0x0300

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <unistd.h>
@@ -23,6 +24,17 @@
 static io_connect_t conn;
 static int failed;
 
+static void diag(const char *fmt, ...)
+{
+   va_list ap;
+   fprintf(stderr, "mesboot checkpoint: ");
+   va_start(ap, fmt);
+   vfprintf(stderr, fmt, ap);
+   va_end(ap);
+   fputc('\n', stderr);
+   fflush(stderr);
+}
+
 static kern_return_t check_io(kern_return_t kr, const char *what)
 {
    if (kr) {
@@ -35,13 +47,17 @@ static kern_return_t check_io(kern_return_t kr, const char *what)
 
 static int open_kext(void)
 {
+   diag("IOServiceGetMatchingService begin");
    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
    if (!svc) { fprintf(stderr, "no PhxBringup\n"); return -1; }
+   diag("IOServiceOpen begin");
    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), UC_TYPE, &conn);
    IOObjectRelease(svc);
    uint64_t hin[2] = {1, 0}, hout[4]; uint32_t hn = 4;
+   diag("PhxBringup hello begin");
    if (kr == 0) kr = IOConnectCallScalarMethod(conn, SEL_HELLO, hin, 2, hout, &hn);
    if (kr) { fprintf(stderr, "open: 0x%x\n", kr); return -1; }
+   diag("PhxBringup hello complete");
    return 0;
 }
 static uint32_t rd(uint32_t reg)
@@ -108,14 +124,19 @@ static int use_mc;
 
 static void gart(void)
 {
+   diag("gart PTE fill begin count=%u", GART_N);
    for (uint64_t i = 0; i < GART_N; i++) {
       uint64_t pte = (FB_PA + i * 4096) | ((getenv("PTE_SYS") && *getenv("PTE_SYS")) ? 0x77 : 0x71);      // VALID | EXEC | READ | WRITE, local FB
       vw(GART_PT + i * 8, (uint32_t)pte);
       vw(GART_PT + i * 8 + 4, (uint32_t)(pte >> 32));
    }
+   diag("gart PTE fill complete");
+   diag("gart translation register programming begin");
    wr(SEG0(0x1713), (uint32_t)(GART_VA >> 12)); wr(SEG0(0x1714), (uint32_t)(GART_VA >> 44));
    wr(SEG0(0x1733), (uint32_t)((GART_VA + (uint64_t)GART_N * 4096 - 1) >> 12)); wr(SEG0(0x1734), (uint32_t)((GART_VA + (uint64_t)GART_N * 4096 - 1) >> 44));
    wr(SEG0(0x16f3), (uint32_t)((FB_PA + GART_PT) | 1)); wr(SEG0(0x16f4), (uint32_t)((FB_PA + GART_PT) >> 32));   // PDB base = physical (FB_PA + vram offset), as the Linux trace
+   diag("gart translation register programming complete");
+   diag("gart aperture registers begin");
    // system aperture / AGP / defaults exactly as the Linux trace (gfxhub_v3_0_init_system_aperture_regs)
    wr(SEG0(0x167c), 0); wr(SEG0(0x167b), 0x00ffffff); wr(SEG0(0x167a), 0);      // AGP_BASE/BOT/TOP (AGP off)
    wr(SEG0(0x167d), 0x00200000); wr(SEG0(0x167e), 0x00205fff);                  // SYSTEM_APERTURE LOW/HIGH = VRAM MC range
@@ -124,6 +145,7 @@ static void gart(void)
    wr(SEG0(0x15c5), 0x00060000);                                                // L2_PROTECTION_FAULT_CNTL2
    wr(SEG0(0x15c4), env_on("FAULT_DEFAULT") ? 0x3ffffffc : 0x00000002);   // debug: no default-page redirect so faults are recorded                                                // L2_PROTECTION_FAULT_CNTL (fault handling on; was missing -> silent drops)
    wr(SEG0(0x15ce), 0xffffffff); wr(SEG0(0x15cf), 0x0000000f); wr(SEG0(0x15d0), 0);  // identity aperture LOW/HIGH (disabled)
+   diag("gart aperture registers complete; VM L2 setup begin");
    wr(SEG0(0x167f), 0x1859);                 // GCMC_VM_MX_L1_TLB_CNTL
    // GCVM L2 exactly as the working Linux driver programs it (regtrace, 1.558983..)
    wr(SEG0(0x15bc), 0x00080e01);             // GCVM_L2_CNTL
@@ -132,14 +154,17 @@ static void gart(void)
    wr(SEG0(0x15d4), 0x00000001);             // GCVM_L2_CNTL4
    wr(SEG0(0x15da), 0x00003fe0);             // GCVM_L2_CNTL5
    wr(SEG0(0x1688), 0x01fffe01);             // GCVM_CONTEXT0_CNTL: enable, depth 0
+   diag("gart VM L2 setup complete; invalidation engines begin");
    // gfxhub_v3_0_program_invalidation: address range of every invalidation engine = everything (was 0 => flushes did nothing)
    for (int e = 0; e < 18; e++) { wr(0x292f + 2 * e, 0xffffffff); wr(0x2930 + 2 * e, 0x0000001f); }
+   diag("gart invalidation engines complete; VMID contexts begin");
    // contexts 1..15 (VMIDs) as the Linux driver enables them
    for (int c = 1; c < 16; c++) {
       wr(0x28e8 + c, 0x01fffe07);
       wr(0x2973 + 2 * c, 0); wr(0x2974 + 2 * c, 0);
       wr(0x2993 + 2 * c, 0xffffffff); wr(0x2994 + 2 * c, 0x0000000f);
    }
+   diag("gart VMID contexts complete; SH_MEM setup begin");
    // SH_MEM_CONFIG / SH_MEM_BASES per VMID as in gfx_v11_0_constants_init (trace 1.559162..)
    for (int v = 0; v < 16; v++) {
       wr(SEG1(0x900), v << 4);
@@ -147,10 +172,13 @@ static void gart(void)
       if (v) wr(0xa9e3, v < 8 ? 0x20001000 : 0x00010002);
    }
    wr(SEG1(0x900), 0);
+   diag("gart SH_MEM setup complete; invalidate request begin");
    wr(SEG0(0x1e1f), rd(SEG0(0x1e1f)) | 0x8000);   // CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE (linux sets it with the gfxhub)
    wr(SEG0(0x16ab + 17), 0x00F80001);          // GCVM_INVALIDATE_ENG17_REQ (the engine amdgpu uses for gmc flushes)
+   diag("gart invalidate request sent; waiting 2ms");
    usleep(2000);
    printf("gart: ack17=0x%x ctx0=0x%x\n", rd(SEG0(0x16bd + 17)), rd(SEG0(0x1688)));
+   diag("gart complete");
 }
 static void grbm_select(uint32_t me, uint32_t pipe, uint32_t queue, uint32_t vmid)
 {
@@ -158,6 +186,7 @@ static void grbm_select(uint32_t me, uint32_t pipe, uint32_t queue, uint32_t vmi
 }
 static void mes_start(void)
 {
+   diag("MES pipe reset begin");
    // uc start from fw headers: lo=0xF0005000? taken from the header words (same for sched + kiq)
    const uint64_t uc = 0xFFFFFFFFF0005000ull >> 2;
    wr(SEG1(0x2807), (1u << 16) | (1u << 17));                // PIPE0/1 RESET
@@ -167,9 +196,11 @@ static void mes_start(void)
       wr(SEG1(0x289d), (uint32_t)(uc >> 32));
    }
    grbm_select(0, 0, 0, 0);
+   diag("MES pipe reset complete; pipe activation begin");
    wr(SEG1(0x2807), (1u << 26) | (1u << 27));                // PIPE0/1 ACTIVE
    usleep(2000);
    printf("mes: CP_MES_CNTL=0x%x\n", rd(SEG1(0x2807)));
+   diag("MES startup complete");
 }
 static void mqd_build(uint64_t mqd, uint64_t ring, uint64_t wb, uint64_t eop, int doorbell, uint32_t db_index)
 {
@@ -307,6 +338,7 @@ static void sched_init(void)
 }
 static int mes_submit(void *pkt, size_t size, size_t api_status_off, const char *what)
 {
+   diag("MES submit %s begin", what);
    uint32_t *dw = pkt;
    uint64_t status_va = VA(SCH_WB + 64);
    for (int i = 0; i < 4; i++) vw(SCH_WB + 64 + i * 4, 0);
@@ -323,9 +355,11 @@ static int mes_submit(void *pkt, size_t size, size_t api_status_off, const char 
    uint32_t *qd = (uint32_t *)&q;
    for (size_t i = 0; i < size / 4; i++) vw(SCH_RING + (sch_wptr + i) * 4, dw[i]);
    for (size_t i = 0; i < sizeof(q) / 4; i++) vw(SCH_RING + (sch_wptr + size / 4 + i) * 4, qd[i]);
+   diag("MES submit %s ring payload written", what);
    sch_wptr += (uint32_t)((size + sizeof(q)) / 4);
    vw(SCH_WB + 16, sch_wptr); vw(SCH_WB + 20, 0);          // wptr shadow (polled by MES) before the doorbell
    db(0x16 * 4, sch_wptr);
+   diag("MES submit %s doorbell sent; waiting for fence", what);
    for (int t = 0; t < 400; t++) {
       usleep(5000);
       if (vr(SCH_WB + 32) == (uint32_t)sch_seq) break;
@@ -335,6 +369,7 @@ static int mes_submit(void *pkt, size_t size, size_t api_status_off, const char 
    grbm_select(0, 0, 0, 0);
    uint32_t f = vr(SCH_WB + 32), st = vr(SCH_WB + 64);
    printf("mes %s: fence=%u (want %llu) status=%u -> %s\n", what, f, (unsigned long long)sch_seq, st, (f == sch_seq && st) ? "OK" : "TIMEOUT");
+   diag("MES submit %s response observed fence=%u status=%u", what, f, st);
    if (f != sch_seq || !st) {
       failed = 1;
       return 1;
@@ -563,7 +598,9 @@ static void vm8_test(void)
 
 static void sched_test(void)
 {
+   diag("scheduler initialization begin");
    sched_init();
+   diag("scheduler initialization complete; SET_HW_RESOURCES begin");
    union MESAPI_SET_HW_RESOURCES r;
    memset(&r, 0, sizeof(r));
    r.header.type = MES_API_TYPE_SCHEDULER;
@@ -584,12 +621,14 @@ static void sched_test(void)
    r.enable_reg_active_poll = 1; r.enable_level_process_quantum_check = 1;
    r.oversubscription_timer = 50;
    if (mes_submit(&r, sizeof(r), offsetof(union MESAPI_SET_HW_RESOURCES, api_status), "SET_HW_RESOURCES")) return;
+   diag("SET_HW_RESOURCES complete; QUERY_SCHED_STATUS begin");
    union MESAPI__QUERY_MES_STATUS q;
    memset(&q, 0, sizeof(q));
    q.header.type = MES_API_TYPE_SCHEDULER;
    q.header.opcode = MES_SCH_API_QUERY_SCHEDULER_STATUS;
    q.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
    if (mes_submit(&q, sizeof(q), offsetof(union MESAPI__QUERY_MES_STATUS, api_status), "QUERY_SCHED_STATUS")) return;
+   diag("QUERY_SCHED_STATUS complete");
    if (env_on("MESBOOT_CS")) compute_via_mes();
    if (!failed && env_on("MESBOOT_GFX")) gfx_via_mes();
 }
@@ -695,13 +734,17 @@ static void gfx_via_mes(void)
 static void sched_test(void);
 static void kiq_init_only(void)
 {
+   diag("KIQ setup begin");
    uint32_t t = rd(SEG1(0x98a)) & 0xffffff00;
    t |= (3u << 5) | (1u << 3);
    wr(SEG1(0x98a), t); wr(SEG1(0x98a), t | 0x80);
    mqd_build(KIQ_MQD, KIQ_RING, KIQ_WB, KIQ_EOP, 1, 0x18);
+   diag("KIQ MQD built; ring clear begin");
    for (int i = 0; i < 1024; i++) vw(KIQ_RING + i * 4, 0);
    for (int i = 0; i < 32; i++) vw(KIQ_WB + i * 4, 0);
+   diag("KIQ ring clear complete; HQD programming begin");
    hqd_program(3, 1, KIQ_MQD, KIQ_RING, KIQ_WB, 0xd8308011, (0x18u << 2) | (1u << 30));
+   diag("KIQ HQD programming complete");
    printf("kiq init: RLC_CP_SCHEDULERS=0x%x\n", rd(SEG1(0x98a)));
 }
 static void kiqreg_test(void)
@@ -757,6 +800,7 @@ static void sdma_sys_test(void)
 
 int main(int argc, char **argv)
 {
+   diag("process begin command=%s", argc > 1 ? argv[1] : "(none)");
    if (open_kext()) return 1;
    if (argc < 2) { fprintf(stderr, "mesboot gart|mes|kiq|all\n"); return 2; }
    int all = !strcmp(argv[1], "all");
@@ -766,7 +810,7 @@ int main(int argc, char **argv)
    if (all || !strcmp(argv[1], "gart")) gart();
    if (all || !strcmp(argv[1], "mes")) mes_start();
    if (!strcmp(argv[1], "kiqdb")) { use_db = 1; kiq_test(); }
-   if (!strcmp(argv[1], "kiqsched")) { kiq_init_only(); sched_test(); }
+   if (!strcmp(argv[1], "kiqsched")) { kiq_init_only(); diag("KIQ complete; scheduler test begin"); sched_test(); diag("scheduler test complete"); }
    if (!strcmp(argv[1], "claim")) {   // GPU is up: let PhxAccel (the Metal accelerator) start on it
       uint64_t in[1] = {1};
       printf("claim -> kr 0x%x\n", check_io(IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL), "claim"));
@@ -783,5 +827,6 @@ int main(int argc, char **argv)
    if (!strcmp(argv[1], "viakiq")) { use_db = 1; kiq_test(); skip_hqd = 1; sched_test(); }
    if (all || !strcmp(argv[1], "kiq")) kiq_test();
    IOServiceClose(conn);
+   diag("process complete command=%s failed=%d", argv[1], failed);
    return failed;
 }

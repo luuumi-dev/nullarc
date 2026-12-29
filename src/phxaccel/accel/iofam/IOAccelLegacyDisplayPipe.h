@@ -11,6 +11,14 @@ enum { kIOAccelLegacyDisplayPipeSize = 0x380 };
 class IOAccelLegacyDisplayPipe : public IOAccelDisplayPipe {
     OSDeclareDefaultStructors(IOAccelLegacyDisplayPipe);
 public:
+    // Tahoe 25G241: inherited slots, not new virtuals. The legacy initializer
+    // also installs the legacy display machine and initializes scanout state.
+    bool init(IOGraphicsAccelerator2 *, IOAccelDisplayMachine *, IOFramebuffer *, unsigned int) APPLE_KEXT_OVERRIDE;
+    void free() APPLE_KEXT_OVERRIDE;
+    void displayModeWillChange() APPLE_KEXT_OVERRIDE;
+    void displayModeDidChange() APPLE_KEXT_OVERRIDE;
+    void framebuffer_will_power_off() APPLE_KEXT_OVERRIDE;
+    void framebuffer_did_power_on() APPLE_KEXT_OVERRIDE;
     virtual bool initScanoutResource(unsigned int, IOAccelResource2*);
     virtual void destroyScanoutResource(unsigned int, IOAccelResource2*);
     virtual void setStereo(IOAccelStereoMode);

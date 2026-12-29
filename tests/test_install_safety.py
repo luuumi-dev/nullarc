@@ -98,6 +98,69 @@ class UninstallSafety(unittest.TestCase):
             self.assertTrue(builder.exists())
 
 
+    def test_missing_builder_rebuilds_without_dropping_other_kexts_or_user_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            kc = base / 'Library/KernelCollections/AuxiliaryKernelExtensions.kc'
+            kc.parent.mkdir(parents=True)
+            kc.write_text('working collection')
+            (base / 'Library/Extensions/PhxAccel.kext').mkdir(parents=True)
+            (base / 'Library/LaunchDaemons').mkdir()
+            gpu = base / 'Users/Shared/gpu'
+            (gpu / 'backup').mkdir(parents=True)
+            (gpu / 'backup/aux.kc.manual').write_text('user backup')
+            (gpu / 'custom.txt').write_text('keep me')
+            (gpu / 'phxboot.sh').write_text('script')
+            commands = base / 'bin'
+            commands.mkdir()
+            for name, body in [('id', 'echo 0'), ('nvram', 'exit 0')]:
+                file = commands / name
+                file.write_text('#!/bin/bash\n' + body + '\n')
+                file.chmod(0o755)
+            kmutil = commands / 'kmutil'
+            kmutil.write_text('''#!/bin/bash
+if [ "$1" = create ]; then
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = -A ]; then printf candidate > "$2"; exit 0; fi
+        shift
+    done
+    exit 1
+fi
+if [ "$1" = inspect ]; then
+    path=""
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = -A ]; then path=$2; break; fi
+        shift
+    done
+    printf 'Extension Information:\\n'
+    printf 'com.apple.driver.AppleHDA 1.0 /Library/Extensions/AppleHDA.kext\\n'
+    printf 'org.example.thirdparty 2.0 /Library/Extensions/Third.kext\\n'
+    case "$path" in
+        *.phx-uninstall-new) ;;
+        *) printf 'com.luuumi.PhxAccel 0.1 /Library/Extensions/PhxAccel.kext\\n' ;;
+    esac
+    exit 0
+fi
+exit 1
+''')
+            kmutil.chmod(0o755)
+            source = (ROOT / 'install/uninstall.sh').read_text()
+            source = re.sub(r'/(Library|System|Users|var)/',
+                            lambda match: str(base) + match.group(0), source)
+            script = base / 'uninstall.sh'
+            script.write_text(source)
+            result = subprocess.run(['bash', str(script), '--keep-efi'], capture_output=True, text=True,
+                                    env=dict(os.environ, PATH=str(commands) + ':' + os.environ['PATH']))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(kc.read_text(), 'candidate')
+            self.assertEqual((gpu / 'backup/aux.kc.manual').read_text(), 'user backup')
+            self.assertEqual((gpu / 'custom.txt').read_text(), 'keep me')
+            backups = list((gpu / 'backup').glob('aux.kc.uninstall-*'))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(), 'working collection')
+            self.assertFalse((gpu / 'phxboot.sh').exists())
+
+
 class InstallAttachmentDiagnostics(unittest.TestCase):
     def check_attachment(self, registry, loaded):
         source = (ROOT / 'install/install.sh').read_text()

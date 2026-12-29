@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
+#include <stdlib.h>
+#include <string.h>
+
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
 @implementation NVMTLQueueReservation @end
 @interface NVMTLSubmissionPart : NSObject {
@@ -95,16 +98,16 @@ static BOOL nvmtl_ws_kernel_waits(void) {
     if (atomic_load(&nvmtl_ws_marks_on) < 0 || now - atomic_load(&nvmtl_ws_marks_checked) > 1000000000ull) {
         const int on = nvmtl_vk_surface_gpu_mark(0, 0) == 0;   // surface 0: a probe the kernel answers and ignores
         if (on != atomic_exchange(&nvmtl_ws_marks_on, on))
-            nvlog("WindowServer frame completion: %s", on ? "the swap waits in NVAccel (no composite wait here)" : "waiting for each composite here");
+            nvlog("WindowServer frame completion: %s", on ? "NVAccel gates present on completion (no composite wait here)" : "waiting for each composite here");
         atomic_store(&nvmtl_ws_marks_checked, now);
     }
     return atomic_load(&nvmtl_ws_marks_on) == 1;
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
-static void nvmtl_ws_mark(uint32_t sid, BOOL pending) { (void)nvmtl_vk_surface_gpu_mark(sid, pending); }
-// Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
-// surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
-// is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
+static uint32_t nvmtl_ws_mark(uint32_t sid, BOOL pending) { return nvmtl_vk_surface_gpu_mark(sid, pending); }
+// Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off and present paths gate
+// reads of a pending surface (NVAccelSurfaceWait). Without that gate a CPU lock or copied present could consume the
+// surface while the GPU is still drawing it: blank window panes, a torn band, a Dock without its icons. Such a package
 // pairs this plugin with an older one) keeps the ordering it was built for: the surface is marked newest after the GPU
 // has finished, and the pending marks are released when the whole command buffer has. Read once per process.
 static BOOL nvmtl_ws_surface_wait(void) {
@@ -121,18 +124,16 @@ static BOOL nvmtl_ws_surface_wait(void) {
 @interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; } @end
 @implementation NVMTLSurfaceHolds @end
 // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
-// dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
+// dirtied: the accepted commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
 @interface NVMTLDeferredPublication : NSObject { @public NVMTLTexture *texture; BOOL dirtied; __weak NVMTLCommandBuffer *owner; } @end
 @implementation NVMTLDeferredPublication @end
 // The kernel keeps one pending bit per surface, with no owner. WindowServer commits overlapping command buffers that
 // write the same surface, so the holders are counted here and the kernel mark is released only when the last of them has
 // finished with it; an older command buffer finishing first would otherwise release a surface the newer one still writes.
-// With the early ordering nothing is published while its surface is still held. A dirtied texture's bookkeeping would
-// call the surface current with another write in flight; a full publication (a private copy, or a texture whose commit
-// mark was refused) locks the surface, and that lock's page-off would wait for a mark only this completion thread can
-// release. Those textures wait in nvmtl_ws_deferred for the holder that releases the surface last.
-// The lock is its own, never the command-buffer class lock, and nothing that can wait for the accelerator runs under it:
-// a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
+// With the early ordering nothing is published while its surface is still held. A dirtied texture's bookkeeping cannot
+// make the surface current with another accepted writer in flight. If a reader lease refuses a commit mark, that
+// command buffer never submits and its temporary holds are unwound. The lock is separate from the command-buffer class
+// lock, and no operation that waits for the accelerator runs under it.
 static NSCountedSet *nvmtl_ws_pending_holds;
 static NSMutableDictionary<NSNumber *, NSMutableArray<NVMTLDeferredPublication *> *> *nvmtl_ws_deferred;
 static NSObject *nvmtl_ws_lock(void) {
@@ -166,6 +167,12 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
         if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
     }
 }
+// A surface with a pending write mark must not be copied: its later part can still be writing it.
+static BOOL nvmtl_ws_surface_pending(uint32_t sid) {
+    @synchronized (nvmtl_ws_lock()) {
+        return [nvmtl_ws_pending_holds countForObject:@(sid)] > 0;
+    }
+}
 // Publishes what was waiting, after the marks are released. Returns NO when one of cb's own textures could not be
 // published (its command buffer fails, as before); another command buffer's has already completed, so that is logged.
 static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
@@ -177,25 +184,70 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
     }
     return ok;
 }
-// Commit, OUTSIDE the command-buffer class lock and before the pending-write records are stamped: the surfaces this
-// command buffer writes are marked pending in the kernel before commit returns, so WindowServer's swap that follows finds
-// the marks; with the early ordering their shared VRAM is first marked newest.
-// A normal IOSurfaceLock waits for GPU work still in flight on the surface (only kIOSurfaceLockAvoidSync skips that),
-// and WindowServer relies on it: a window capture locks the surface it is still drawing (SkyLight's
-// do_finish_and_clear_capture_state). The VRAM copy was marked newest only after the GPU finished, so a lock that came
-// first found the system copy current and read zeros (black screenshots, blank Dock thumbnails, black lock screen).
-// Marked here, the lock pages the surface off, and the page-off waits for the pending mark to clear.
-// The VRAM mark takes the accelerator lock, which a page-off waiting for a pending surface holds until the completion
-// thread releases that surface. So it runs outside the class lock (the completion thread takes that one between command
-// buffers), and before this command buffer's own pending marks: with those in first, a page-off of a surface this
-// command buffer writes would wait for it, and it cannot complete while its commit waits here. Either way only the
-// kernel's 100 ms bound would end the wait, and the page-off would then copy unfinished pixels.
-// The VRAM mark moves the IOSurface seed, so the pending-write records are stamped after it
-// (nvmtl_surface_register_writes): a record stamped before the move matched nothing, every frame's read of the surface
-// still in flight took the CPU path (page-off, wait, 8 MB upload) on the compositor's thread, and a 144 Hz desktop ran
-// at 90 frames a second.
-static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
-    if (!nvmtl_ws_kernel_waits()) return;
+// Commit, outside the command-buffer class lock and before pending-write records are stamped: the surfaces this command
+// buffer writes are marked before it can reach the GPU. NVAccel refuses a mark while a CPU/present reader lease is held;
+// this command buffer then completes with an error without submitting a write that could race that reader. A read lease
+// also keeps pageoff and scanout ownership stable through their copy/flip operation. The VRAM mark moves the IOSurface
+// seed, so pending-write records are registered only after it; stamping them first made every in-flight frame miss its
+// record and fall back to a CPU upload on the compositor thread.
+// A partially redrawn desktop depends on every preceding composite. When
+// our serial DMA worker owns the source, join its completion before retrying
+// a rejected write. Never wait under the mark lock or on unrelated readers.
+static _Atomic uint32_t nvmtl_dma_reader;
+static dispatch_group_t nvmtl_dma_group(void) {
+    static dispatch_group_t group;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ group = dispatch_group_create(); });
+    return group;
+}
+// One worker owns the DMA path. Retain at most one newer composite while
+// it waits for the latch/fence. Never hold this lock across IOKit or a release.
+static _Atomic int sc_pending;
+static NVMTLTexture *sc_latest;
+static uint64_t sc_since_ms;
+static BOOL sc_warned;
+static NSObject *nvmtl_frame_lock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+static BOOL nvmtl_frame_offer(NVMTLTexture *texture, uint64_t now_ms, BOOL defer, BOOL *warn) {
+    __attribute__((objc_precise_lifetime)) NVMTLTexture *old = nil;
+    @synchronized (nvmtl_frame_lock()) {
+        if (!atomic_load(&sc_pending)) {
+            atomic_store(&sc_pending, 1);
+            sc_since_ms = now_ms;
+            sc_warned = NO;
+            return YES;
+        }
+        if (now_ms > sc_since_ms + 500 && !sc_warned) {
+            sc_warned = YES;
+            *warn = YES;
+        }
+        if (defer) {
+            old = sc_latest;
+            sc_latest = texture;
+        }
+    }
+    return NO;
+}
+static NVMTLTexture *nvmtl_frame_next(uint64_t now_ms) {
+    @synchronized (nvmtl_frame_lock()) {
+        NVMTLTexture *next = sc_latest;
+        sc_latest = nil;
+        if (next) {
+            sc_since_ms = now_ms;
+            sc_warned = NO;
+        } else {
+            atomic_store(&sc_pending, 0);
+        }
+        return next;
+    }
+}
+
+static BOOL nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
+    if (!nvmtl_ws_kernel_waits()) return YES;
     NSMutableSet *ids = nil;
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
@@ -204,9 +256,58 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
             [ids addObject:@(IOSurfaceGetID(t->_surf))];
         }
     }
-    if (!ids) return;
+    if (!ids) return YES;
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
-    holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
+    holds->ids = [NSMutableSet new]; holds->early = nvmtl_ws_surface_wait();
+    uint32_t refused = 0;
+    uint32_t status = 0;
+    // A scanout read usually completes in ~1 ms. Give it a bounded
+    // chance to retire, without blocking completion on nvmtl_ws_lock.
+    // Share one deadline across the entire command buffer.
+    unsigned long long deadline = 0;
+    BOOL joinedDMA = NO;
+    for (NSNumber *n in ids) {
+        for (;;) {
+            @synchronized (nvmtl_ws_lock()) {
+                status = nvmtl_ws_mark(n.unsignedIntValue, YES);
+                if (!status) {
+                    if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
+                    [nvmtl_ws_pending_holds addObject:n];
+                    [holds->ids addObject:n];
+                }
+            }
+            if (!status) break;
+            if (status == 0x80000007u && !joinedDMA &&
+                atomic_load(&nvmtl_dma_reader) == n.unsignedIntValue) {
+                joinedDMA = YES;
+                // Bound this dependency by the existing CP DMA fence wait.
+                long timedOut = dispatch_group_wait(nvmtl_dma_group(),
+                    dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC));
+                static _Atomic unsigned joins;
+                unsigned count = atomic_fetch_add(&joins, 1) + 1;
+                if (timedOut || count <= 4 || !(count % 120))
+                    nvlog("scanout: DMA reader join #%u surface %u timeout %ld", count, n.unsignedIntValue, timedOut);
+                if (!timedOut) continue; // kernel ownership must still be rechecked
+                refused = n.unsignedIntValue;
+                break;
+            }
+            const unsigned long long now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (!deadline) deadline = now + 2000000ull;
+            if (status != 0x80000007u || now >= deadline) {
+                refused = n.unsignedIntValue;
+                break;
+            }
+            usleep(100);
+        }
+        if (status) break;
+    }
+    if (refused) {
+        NSMutableArray *settled = [NSMutableArray new];
+        for (NSNumber *n in [holds->ids.allObjects copy]) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+        (void)nvmtl_ws_publish_settled(settled, nil);
+        nvlog("WindowServer surface %u: write mark refused rc=0x%x; command buffer will fail without submit", refused, status);
+        return NO;
+    }
     if (holds->early) {
         NSMutableSet *dirtied = [NSMutableSet new];
         for (NVMTLSubmissionPart *part in cb->_parts) {
@@ -216,11 +317,8 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         }
         holds->dirtied = dirtied;
     }
-    @synchronized (nvmtl_ws_lock()) {
-        if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
-    }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YES;
 }
 // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
 // and keeps the marks until the end of the command buffer (nvmtl_ws_mark_ready), as before. With it, returns nothing:
@@ -228,10 +326,14 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
 // receives what the releases freed, to be published after them (a CPU lock waiting in the page-off for a mark holds the
 // surface's lock, which publication takes). Released earlier, the swap or a capture would read the surface with a later
 // part's write still in flight.
-static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled) {
+static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled,
+                                     NSMutableArray *scanout) {
     NVMTLSubmissionPart *part = cb->_parts[index];
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
     NSMutableArray *publish = [NSMutableArray new];
+    // The scan-out picker needs every surface this part wrote, including the ones whose publication is deferred (early
+    // holds): those are exactly the IOSurfaces, and they never appear in `publish` below.
+    if (scanout) for (NVMTLTexture *t in part->surfaces) if (t->_surf) [scanout addObject:t];
     if (!holds || !holds->early) { for (NVMTLTexture *t in part->surfaces) [publish addObject:t]; return publish; }
     NSMutableArray *last = [NSMutableArray new];
     for (NVMTLTexture *t in part->surfaces) {
@@ -496,7 +598,7 @@ static NSMapTable *nvmtl_evfold_submitted;
 static _Atomic unsigned long long gEvFold, gEvFoldEmpty;
 static BOOL nvmtl_evfold_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_EVFOLD"); on = !(e && e[0] == '0');
+    if (on < 0) { const char *e = getenv("NVMTL_EVFOLD"); on = (e && e[0] == '1');
         nvlog("commit: sub1 EVFOLD %s - an event wait whose signal is already in the channel %s (NVMTL_EVFOLD=%s)",
               on ? "ON" : "off", on ? "is ordered by the channel, no CPU hold" : "is held until the CPU reads the signal", e ? e : "unset"); }
     return on;
@@ -631,7 +733,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
 }
 - (BOOL)nvmtlAdvancePart {
     if (_executionDone) return NO;
-    if (_cbError) { [self nvmtlFinishExecution:_cbError]; return YES; }
+    if (_cbError) { [self nvmtlMarkScheduled]; [self nvmtlFinishExecution:_cbError]; return YES; }
     if (_nextPart >= _parts.count) { [self nvmtlFinishExecution:nil]; return YES; }
     NVMTLSubmissionPart *part = _parts[_nextPart];
     BOOL ahead;   // claimed under the class lock: the commit-time pass stops at a claimed part
@@ -673,8 +775,137 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+            NSMutableArray *scanout = [NSMutableArray new];
+            NSArray *landed = nvmtl_ws_part_landed(self, _nextPart, settled, scanout);
+            {
+                static _Atomic unsigned long long pl_dbg;
+                const unsigned long long n = atomic_fetch_add(&pl_dbg, 1);
+                if (n < 3 || n % 1000 == 0) nvlog("scanout: part_landed #%llu textures %lu", n, (unsigned long)landed.count);
+            }
+            // Publish settled surfaces BEFORE the scan-out picker reads them. The picker used every _surf texture of
+            // the part, including early-hold ones whose later writes were still in flight; copying those produced the
+            // partial Safari thumbnails and old-frame flashes.
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+            {
+                NSMutableSet *ready = [NSMutableSet new];
+                for (NVMTLTexture *texture in landed) if (texture->_surf) [ready addObject:texture];
+                for (NVMTLDeferredPublication *d in settled) if (d->texture) [ready addObject:d->texture];
+                for (NSUInteger i = 0; i < scanout.count; ) {
+                    NVMTLTexture *texture = scanout[i];
+                    if ([ready containsObject:texture]) i++;
+                    else [scanout removeObjectAtIndex:i];
+                }
+            }
+            // The surface image is built on the IOSurface's own pages, so the frame can go to the carve-out with PM4
+            // DMA_DATA on the compute ring instead of vkCmdCopyImageToBuffer: RADV once stopped signalling its fence
+            // and took WindowServer down with it. A part can hold several 2880x1800 surfaces (layers, the previous
+            // session's backdrop), and the pipe id is the only thing that says which one is the frame - so pick the
+            // LAST texture of this part that the pipe is showing, and copy exactly one frame per part.
+            uint32_t pnow = 0, pprev = 0;
+            const int have_pipe = nvmtl_cpdma_pipe(&pnow, &pprev) == 0;
+            static NVMTLTexture *recent[8];   // the last few parts' landed textures; the pipe and a part can be one frame apart
+            static unsigned recent_n;
+            NVMTLTexture *pick = nil;
+            for (NVMTLTexture *texture in landed) {
+                if (![texture nvmtlSurfaceOut]) published = NO;
+            }
+            for (NVMTLTexture *texture in scanout) {
+                if (!texture->_i.img || !texture->_surf || !texture->_hostOn) continue;
+                const uint32_t sid = (uint32_t)IOSurfaceGetID(texture->_surf);
+                if (nvmtl_ws_surface_pending(sid)) continue;
+                // Only the surface the pipe is about to scan. Accepting the previous one too made the plugin copy two
+                // different frames alternately (0x2 / 0xa), each into its own buffer, so the panel showed the two of
+                // them flickering instead of advancing.
+                if (have_pipe && pnow && sid == pnow) pick = texture;
+            }
+            // A landed surface can be a layer (0x3/0x4) while the pipe already scans the composite (0x2/0x5): the
+            // textures and the pipe are up to a few parts apart. Keep the recent landed textures and fall back to the
+            // newest one whose id the pipe shows now. A previous frame can contain an old cursor.
+            for (NVMTLTexture *texture in scanout) {
+                if (texture->_surf) recent[recent_n++ & 7u] = texture;
+            }
+            if (!pick && pnow) {
+                for (unsigned k = 0; k < 8; k++) {
+                    NVMTLTexture *texture = recent[(recent_n + 8u - 1u - k) & 7u];
+                    if (!texture || !texture->_surf || !texture->_i.img || !texture->_hostOn) continue;
+                    const uint32_t sid = (uint32_t)IOSurfaceGetID(texture->_surf);
+                    if (nvmtl_ws_surface_pending(sid)) continue;
+                    if (sid == pnow) { pick = texture; break; }
+                }
+            }
+            {
+                // Why the GPU path copies nothing: show every surface this part landed and the pipe's pair.
+                static _Atomic unsigned long long pickdbg;
+                const unsigned long long pn = atomic_fetch_add(&pickdbg, 1);
+                if (pn < 8 || pn % 500 == 0) {
+                    NSMutableString *sids = [NSMutableString string];
+                    for (NVMTLTexture *texture in landed) {
+                        if (!texture->_surf) { [sids appendString:@"- "]; continue; }
+                        [sids appendFormat:@"0x%x ", (unsigned)IOSurfaceGetID(texture->_surf)];
+                    }
+                    nvlog("scanout: landed [%s] pipe 0x%x/0x%x pick %s",
+                          sids.UTF8String, pnow, pprev, pick ? "yes" : "none");
+                    if (!pick) {
+                        NSMutableString *cand = [NSMutableString string];
+                        for (NVMTLTexture *t in scanout) {
+                            if (!t->_surf) continue;
+                            [cand appendFormat:@"0x%x%s ", (unsigned)IOSurfaceGetID(t->_surf),
+                             (t->_i.img && t->_hostOn) ? "" : "!"];
+                        }
+                        nvlog("scanout: pick none, candidates [%s] pipe 0x%x/0x%x", cand.UTF8String, pnow, pprev);
+                    }
+                }
+            }
+            // Raw DMA copies the surface's bytes verbatim; the framebuffer's HUBP pixel format follows the
+            // IOSurface format published with the surface id, so packed 10-bit frames need no conversion here.
+            if (pick) {
+                static dispatch_queue_t sc_q;
+                static dispatch_once_t sc_once;
+                static nvk_queue vkq;
+                static int vkq_state;
+                dispatch_once(&sc_once, ^{
+                    sc_q = dispatch_queue_create("nvmtl.scanout", DISPATCH_QUEUE_SERIAL);
+                    const char *path = getenv("NVMTL_SCANOUT_PATH");
+                    vkq_state = (path && !strcmp(path, "radv")) ? nvmtl_vk_queue_create(&vkq) : -1;
+                });
+                BOOL warn = NO;
+                const uint64_t now_ms = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ull;
+                if (nvmtl_frame_offer(pick, now_ms, vkq_state != 0, &warn)) {
+                    // Release the first texture as soon as its turn ends, even if the worker
+                    // keeps draining newer frames throughout a long animation.
+                    __block NVMTLTexture *frame = pick;
+                    dispatch_async(sc_q, ^{
+                        do {
+                            @autoreleasepool {
+                                IOSurfaceRef surface = frame->_surf;
+                                uint32_t sid = surface ? IOSurfaceGetID(surface) : 0;
+                                uint32_t pixfmt = surface ? (uint32_t)IOSurfaceGetPixelFormat(surface) : 0;
+                                void *base = surface ? IOSurfaceGetBaseAddress(surface) : NULL;
+                                size_t row = base ? IOSurfaceGetBytesPerRow(surface) : 0;
+                                // A deferred surface may have acquired a writer. CPDMA also
+                                // rechecks the current pipe and acquires the kernel read lease.
+                                if (sid && row && frame->_i.img && frame->_hostOn &&
+                                    !nvmtl_ws_surface_pending(sid)) {
+                                    if (vkq_state == 0) nvmtl_scanout_copy(&vkq, frame->_i.img, sid, pixfmt);
+                                    else {
+                                        dispatch_group_enter(nvmtl_dma_group());
+                                        atomic_store(&nvmtl_dma_reader, sid);
+                                        int rc = nvmtl_cpdma_copy(base, row, sid, pixfmt);
+                                        atomic_store(&nvmtl_dma_reader, 0);
+                                        dispatch_group_leave(nvmtl_dma_group());
+                                        // Let producers replace sc_latest until the hardware
+                                        // latches. Never hold the source reader across VBL.
+                                        if (rc == 0) nvmtl_cpdma_wait_latch();
+                                    }
+                                }
+                                frame = nvmtl_frame_next(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ull);
+                            }
+                        } while (frame);
+                    });
+                } else if (warn) {
+                    nvlog("scanout: worker stuck for 500 ms; no additional worker dispatched");
+                }
+            }
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
         if (!published) {
@@ -717,10 +948,12 @@ static void nvmtl_gsub_ahead_pass1(void) {
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
-    nvmtl_ws_mark_pending(self);
+    const BOOL marksReady = nvmtl_ws_mark_pending(self);
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
-        nvmtl_surface_register_writes(self);
+        if (marksReady) nvmtl_surface_register_writes(self);
+        else _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+            userInfo:@{NSLocalizedDescriptionKey:@"A display reader still owns a surface targeted by this command buffer"}];
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
         nvmtl_pump_buffers();

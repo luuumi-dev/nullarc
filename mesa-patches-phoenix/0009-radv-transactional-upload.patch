@@ -1,0 +1,54 @@
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1554,7 +1554,13 @@
+       return false;
+    }
+ 
+-   radv_cs_add_buffer(device->ws, cs->b, bo);
++   void *map = radv_buffer_map(device->ws, bo);
++   if (!map) {
++      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      radv_bo_destroy(device, &cmd_buffer->vk.base, bo);
++      return false;
++   }
++
+    if (cmd_buffer->upload.upload_bo) {
+       upload = malloc(sizeof(*upload));
+ 
+@@ -1568,15 +1574,11 @@
+       list_add(&upload->list, &cmd_buffer->upload.list);
+    }
+ 
++   radv_cs_add_buffer(device->ws, cs->b, bo);
+    cmd_buffer->upload.upload_bo = bo;
+    cmd_buffer->upload.size = new_size;
+    cmd_buffer->upload.offset = 0;
+-   cmd_buffer->upload.map = radv_buffer_map(device->ws, cmd_buffer->upload.upload_bo);
+-
+-   if (!cmd_buffer->upload.map) {
+-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-      return false;
+-   }
++   cmd_buffer->upload.map = map;
+ 
+    radv_rmv_log_command_buffer_bo_create(device, cmd_buffer->upload.upload_bo, 0, cmd_buffer->upload.size, 0);
+ 
+@@ -1587,6 +1589,9 @@
+ radv_cmd_buffer_upload_alloc_aligned(struct radv_cmd_buffer *cmd_buffer, unsigned size, unsigned alignment,
+                                      unsigned *out_offset, void **ptr)
+ {
++   if (vk_command_buffer_has_error(&cmd_buffer->vk))
++      return false;
++
+    assert(size % 4 == 0);
+ 
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+@@ -1604,7 +1609,7 @@
+ 
+    if (alignment)
+       offset = align(offset, alignment);
+-   if (offset + size > cmd_buffer->upload.size) {
++   if (!cmd_buffer->upload.map || (uint64_t)offset + size > cmd_buffer->upload.size) {
+       if (!radv_cmd_buffer_resize_upload_buf(cmd_buffer, size))
+          return false;
+       offset = 0;

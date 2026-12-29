@@ -143,15 +143,16 @@ class NVDisplayPipe : public IOAccelLegacyDisplayPipe {
     OSDeclareDefaultStructors(NVDisplayPipe)
     NM_TAHOE_FWD(NVDisplayPipe)
 public:
+    bool init(IOGraphicsAccelerator2 *, IOAccelDisplayMachine *, IOFramebuffer *, unsigned int) APPLE_KEXT_OVERRIDE;
     IOAccelMemory *initFramebufferResource(unsigned int index, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
     IOReturn validateTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     bool     isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     void     free() APPLE_KEXT_OVERRIDE;
     enum { kIopSrcSlots = 4 };
-    struct NVIopSrc { unsigned id; IOMemoryDescriptor *md; IOMemoryMap *map; } fIopSrc[kIopSrcSlots];
-    unsigned fIopNext;
-    uint64_t fIopVblSeq;   // PhxFB's VBL tick count when the last frame was copied (debug.nvaccel_iop_vsync)
+    struct NVIopSrc { unsigned id; IOMemoryDescriptor *md; IOMemoryMap *map; } fIopSrc[kIopSrcSlots]{};
+    unsigned fIopNext = 0;
+    uint64_t fIopVblSeq = 0;   // PhxFB's VBL tick count when the last frame was copied (debug.nvaccel_iop_vsync)
     const void *iopMapSurface(unsigned id, IOMemoryDescriptor *md, unsigned long long need);
     void        iopDropSources();
 };

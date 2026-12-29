@@ -65,20 +65,23 @@ class HangWatchTest(unittest.TestCase):
 
     def test_distant_reports_do_not_reboot(self):
         events, _ = self.run_watch([
+            {'time':900, 'reports':[]},
             {'time':1000, 'reports':['WindowServer-a.ips']},
             {'time':1401, 'reports':['WindowServer-a.ips', 'WindowServer-b.ips']}])
         self.assertEqual(events, [])
 
     def test_second_recent_report_reboots(self):
         events, _ = self.run_watch([
+            {'time':900, 'reports':[]},
             {'time':1000, 'reports':['WindowServer-a.ips']},
-            {'time':1300, 'reports':['WindowServer-a.ips', 'WindowServer-b.ips']}])
-        self.assertEqual(events, ['1300'])
+            {'time':1100, 'reports':['WindowServer-a.ips', 'WindowServer-b.ips']}])
+        self.assertEqual(events, ['1100'])
 
-    def test_watchdog_spins_count_with_crash_reports(self):
-        events, _ = self.run_watch([{'time':1000, 'reports':[
-            'WindowServer_a_userspace_watchdog_timeout.spin', 'WindowServer-b.ips', 'Other.ips']}])
-        self.assertEqual(events, ['1000'])
+    def test_watchdog_spin_does_not_double_count_one_ips(self):
+        events, _ = self.run_watch([
+            {'time':900, 'reports':[]},
+            {'time':1000, 'reports':['WindowServer_a_userspace_watchdog_timeout.spin', 'WindowServer-b.ips']}])
+        self.assertEqual(events, [])
 
     def test_report_rotation_restarts_counter(self):
         events, _ = self.run_watch([
@@ -88,14 +91,16 @@ class HangWatchTest(unittest.TestCase):
         self.assertEqual(events, [])
 
     def test_third_reboot_in_hour_disarms_acceleration(self):
-        events, armed = self.run_watch([{'time':4000, 'reports':[
-            'WindowServer-a.ips', 'WindowServer-b.ips']}], history=[100, 1000, 2000])
+        events, armed = self.run_watch([
+            {'time':3900, 'reports':[]},
+            {'time':4000, 'reports':['WindowServer-a.ips', 'WindowServer-b.ips']}], history=[3890, 3950])
         self.assertEqual(events, ['4000'])
         self.assertFalse(armed)
 
     def test_old_reboot_history_does_not_disarm(self):
-        events, armed = self.run_watch([{'time':5000, 'reports':[
-            'WindowServer-a.ips', 'WindowServer-b.ips']}], history=[100, 1000])
+        events, armed = self.run_watch([
+            {'time':4900, 'reports':[]},
+            {'time':5000, 'reports':['WindowServer-a.ips', 'WindowServer-b.ips']}], history=[100, 1000])
         self.assertEqual(events, ['5000'])
         self.assertTrue(armed)
 

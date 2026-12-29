@@ -13,6 +13,12 @@
 #include <IOKit/IOKitLib.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,6 +37,132 @@
 #define SEL_DBG_VRAM_WRITE 109
 
 static io_connect_t conn;
+
+struct named_choice { const char *name; const char *description; };
+static const struct named_choice profiles[] = {
+   {"off", "firmware framebuffer; boot args -phxbringupoff -phxfboff; reboot required"},
+   {"bringup-diagnostic", "PhxBringup diagnostics; acceleration frontend disabled; reboot required"},
+   {"display-only", "PhxBringup + PhxAMDFB display; Metal client allow-list stays restricted; reboot required"},
+   {"full-accel", "PhxBringup + PhxAMDFB + PhxAccel/RADV; full user acceleration; reboot required"},
+   {"recovery-framebuffer", "Recovery-only PhxAMDFB frontend; Recovery KC integration required; reboot required"},
+};
+static const struct named_choice modes[] = {
+   {"diagnostic", "diagnostic collection; GPU copy disabled"},
+   {"cpu-fallback", "CPU framebuffer copy; GPU rendering remains available only if profile permits"},
+   {"gpu-copy", "existing userspace GPU-copy scanout path; requires full-accel profile and carve-out"},
+   {"direct-scanout", "requested path is currently unavailable; boot controller falls back to cpu-fallback"},
+   {"auto", "select gpu-copy for full-accel, otherwise cpu-fallback"},
+};
+
+static int choice_valid(const struct named_choice *choices, size_t count, const char *name)
+{
+   for (size_t i = 0; i < count; i++) if (!strcmp(choices[i].name, name)) return 1;
+   return 0;
+}
+
+static int read_choice(const char *path, char *out, size_t cap)
+{
+   int fd = open(path, O_RDONLY | O_NOFOLLOW);
+   if (fd < 0) return -1;
+   size_t used = 0;
+   int saved = 0;
+   while (used < cap - 1) {
+      ssize_t n = read(fd, out + used, cap - 1 - used);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) { saved = errno; break; }
+      if (!n) break;
+      used += (size_t)n;
+   }
+   close(fd);
+   if (saved) { errno = saved; return -1; }
+   if (!used || used >= cap - 1) { errno = used ? EOVERFLOW : EINVAL; return -1; }
+   while (used > 0 && (out[used - 1] == '\n' || out[used - 1] == '\r')) used--;
+   out[used] = 0;
+   for (size_t i = 0; i < used; i++) {
+      if (out[i] == '\0' || out[i] == '\n' || out[i] == '\r' || out[i] == '/') { errno = EINVAL; return -1; }
+   }
+   if (!used) { errno = EINVAL; return -1; }
+   return 0;
+}
+
+static int atomic_choice_write(const char *path, const char *value)
+{
+   char tmp[PATH_MAX];
+   int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+   if (n < 0 || (size_t)n >= sizeof(tmp)) { errno = ENAMETOOLONG; return -1; }
+   int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+   if (fd < 0) return -1;
+   char data[96];
+   n = snprintf(data, sizeof(data), "%s\n", value);
+   ssize_t off = 0;
+   while (n > 0 && off < n) {
+      ssize_t wrote = write(fd, data + off, (size_t)(n - off));
+      if (wrote < 0 && errno == EINTR) continue;
+      if (wrote <= 0) { int e = wrote == 0 ? EIO : errno; close(fd); unlink(tmp); errno = e; return -1; }
+      off += wrote;
+   }
+   if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+   if (close(fd) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
+   if (rename(tmp, path) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
+   return 0;
+}
+
+static int run_choice_command(const char *kind, int argc, char **argv,
+                              const struct named_choice *choices, size_t count, const char *envPath,
+                              const char *defaultPath)
+{
+   if (argc < 3) { fprintf(stderr, "usage: phxctl %s list|status|set <name>|rollback\n", kind); return 2; }
+   const char *path = getenv(envPath);
+   if (!path || !*path) path = defaultPath;
+   char previousPath[PATH_MAX];
+   int pn = snprintf(previousPath, sizeof(previousPath), "%s.previous", path);
+   if (pn < 0 || (size_t)pn >= sizeof(previousPath)) { fprintf(stderr, "choice path too long\n"); return 2; }
+   if (!strcmp(argv[2], "list")) {
+      for (size_t i = 0; i < count; i++) printf("%-22s %s\n", choices[i].name, choices[i].description);
+      return 0;
+   }
+   char current[96] = "(unset)", previous[96] = "(none)";
+   const int currentRead = read_choice(path, current, sizeof(current));
+   const int currentError = errno;
+   if (currentRead && currentError != ENOENT) snprintf(current, sizeof(current), "%s", "(invalid)");
+   const int previousRead = read_choice(previousPath, previous, sizeof(previous));
+   const int previousError = errno;
+   if (previousRead && previousError != ENOENT) snprintf(previous, sizeof(previous), "%s", "(invalid)");
+   if (!strcmp(argv[2], "status")) {
+      if (!strcmp(kind, "mode")) {
+         const char *effectivePath = getenv("PHX_MODE_EFFECTIVE_PATH");
+         if (!effectivePath || !*effectivePath) effectivePath = "/Users/Shared/gpu/mode-effective";
+         char effective[96] = "(unset)";
+         const int effectiveRead = read_choice(effectivePath, effective, sizeof(effective));
+         if (effectiveRead && errno != ENOENT) snprintf(effective, sizeof(effective), "%s", "(invalid)");
+         printf("%s=%s effective=%s previous=%s\n", kind, current, effective, previous);
+      } else {
+         printf("%s=%s previous=%s\n", kind, current, previous);
+      }
+      return 0;
+   }
+   if (currentRead && currentError != ENOENT) {
+      fprintf(stderr, "current %s choice is unreadable or invalid; refusing to overwrite it\n", kind);
+      return 1;
+   }
+   const char *next = NULL;
+   if (!strcmp(argv[2], "set") && argc == 4) {
+      if (!choice_valid(choices, count, argv[3])) { fprintf(stderr, "unknown %s: %s\n", kind, argv[3]); return 2; }
+      next = argv[3];
+   } else if (!strcmp(argv[2], "rollback") && argc == 3) {
+      if (!choice_valid(choices, count, previous)) { fprintf(stderr, "no valid previous %s\n", kind); return 1; }
+      next = previous;
+   } else {
+      fprintf(stderr, "usage: phxctl %s list|status|set <name>|rollback\n", kind);
+      return 2;
+   }
+   if (choice_valid(choices, count, current) && atomic_choice_write(previousPath, current) != 0) {
+      perror("save previous choice"); return 1;
+   }
+   if (atomic_choice_write(path, next) != 0) { perror("save choice"); return 1; }
+   printf("selected %s=%s for next boot; reboot required; saved at %s\n", kind, next, path);
+   return 0;
+}
 
 static int open_kext(void)
 {
@@ -123,10 +255,16 @@ static const struct named_reg gc_regs[] = {
 int main(int argc, char **argv)
 {
    if (argc < 2) {
-      fprintf(stderr, "usage: phxctl regs <dword>... | gc | smu <msg> [arg] | smuinfo | "
+      fprintf(stderr, "usage: phxctl profile|mode list|status|set <name>|rollback | regs <dword>... | gc | smu <msg> [arg] | smuinfo | "
                       "psp status|create <off>|destroy | vram <off> [count]\n");
       return 2;
    }
+   if (!strcmp(argv[1], "profile"))
+      return run_choice_command("profile", argc, argv, profiles, sizeof(profiles)/sizeof(profiles[0]),
+                                "PHX_PROFILE_PATH", "/Users/Shared/gpu/profile");
+   if (!strcmp(argv[1], "mode"))
+      return run_choice_command("mode", argc, argv, modes, sizeof(modes)/sizeof(modes[0]),
+                                "PHX_MODE_PATH", "/Users/Shared/gpu/mode");
    if (open_kext())
       return 1;
 

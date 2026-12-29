@@ -2063,7 +2063,8 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     if (!d || (!depth && nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8))) { MTLSizeAndAlign r = { 0, 256 }; return r; }
     uint32_t mtl_type = (uint32_t)d.textureType;
     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
-    if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, depth,
+    const uint32_t samples = (d.textureType == MTLTextureType2DMultisample || mtl_type == 8) ? (uint32_t)d.sampleCount : 1u;
+    if (nvmtl_vk_image_size_align_ms((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, samples, depth,
                                   (d.usage & MTLTextureUsageShaderWrite) != 0 && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
     MTLSizeAndAlign r = { sz, al }; return r;
 }
@@ -2111,7 +2112,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     nvlog("recommendedMaxWorkingSetSize -> %llu MB", (unsigned long long)(ws >> 20));
     return ws;
 }
-- (BOOL)hasUnifiedMemory { return NO; }
+// Phoenix is an APU: CPU and GPU share one pool of DRAM, there is no separate VRAM. Answering NO here made Metal treat
+// every buffer as needing a copy between "host" and "device" memory, which is both wrong for this chip and felt as
+// stutter in apps that check this flag to pick their path.
+- (BOOL)hasUnifiedMemory { return YES; }
 - (uint64_t)dedicatedMemorySize { return nvmtl_vk_vram_bytes(); }
 
 - (BOOL)nvmtlSampleCountOK:(NSUInteger)n {
@@ -2220,4 +2224,6 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 #import "NVMTLEmbedded.m"
 #import "NVMTLVendorCompiler.m"
 #include "nvmtl_vk.c"
+#include "nvmtl_scanout.c"
+#include "nvmtl_cpdma.c"
 #import "NVMTLSass.m"

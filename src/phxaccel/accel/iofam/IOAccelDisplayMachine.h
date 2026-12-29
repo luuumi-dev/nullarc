@@ -28,7 +28,7 @@ public:
     virtual void framebuffer_did_power_on(unsigned int);
     virtual void display_mode_will_change(unsigned int);
     virtual void display_mode_did_change(unsigned int);
-    virtual void found_framebuffer(IOFramebuffer *);
+    virtual bool found_framebuffer(IOFramebuffer *);
 
     unsigned int getFramebufferCount() const;
 private:

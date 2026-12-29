@@ -1,0 +1,31 @@
+#!/bin/bash
+# local.phxgpu: keep the GPU scan-out backend enabled after GUI login.
+# Runs as root from a LaunchDaemon; the kext sysctls reset on every boot.
+LOG=/var/log/phxgpu.log
+exec >>"$LOG" 2>&1
+[ -e /Users/Shared/gpu/phxgpu-off ] && exit 0
+PROFILE=$(cat /Users/Shared/gpu/profile 2>/dev/null); PROFILE=${PROFILE:-full-accel}
+MODE=$(cat /Users/Shared/gpu/mode-effective 2>/dev/null)
+[ -n "$MODE" ] || { MODE=$(cat /Users/Shared/gpu/mode 2>/dev/null); MODE=${MODE:-auto}; }
+if [ "$PROFILE" != full-accel ] || { [ "$MODE" != gpu-copy ] && [ "$MODE" != auto ]; }; then
+    /usr/sbin/sysctl -w debug.phxfb_gpucopy=0 >/dev/null 2>&1 || true
+    echo "GPU-copy autostart skipped (profile=$PROFILE mode=$MODE)"
+    exit 0
+fi
+# loginwindow has console=root; wait for a real GUI session.
+[ "$(stat -f%Su /dev/console)" = "root" ] && exit 0
+pgrep -x WindowServer >/dev/null 2>&1 || exit 0
+/usr/sbin/sysctl -n debug.phxfb_gpucopy >/dev/null 2>&1 || exit 0
+c=$(/usr/sbin/sysctl -n debug.phxfb_carveout 2>/dev/null)
+g=$(/usr/sbin/sysctl -n debug.phxfb_gpucopy 2>/dev/null)
+if [ "$c" != "1" ] || [ "$g" != "1" ]; then
+    echo "== $(date '+%F %T') enabling GPU path (carveout=${c:-?} gpucopy=${g:-?})"
+    # setCarveOut samples gGpuCopy when mapping the slots. Arm DMA first
+    # so HUBP stays on the boot frame until the first completed GPU flip.
+    /usr/sbin/sysctl -w debug.phxfb_gpucopy=1 || exit 1
+    /usr/sbin/sysctl -w debug.phxfb_carveout=1 || {
+        /usr/sbin/sysctl -w debug.phxfb_gpucopy=0 >/dev/null 2>&1 || true
+        exit 1
+    }
+    echo "carveout=$(/usr/sbin/sysctl -n debug.phxfb_carveout) gpucopy=$(/usr/sbin/sysctl -n debug.phxfb_gpucopy)"
+fi

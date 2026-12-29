@@ -38,3 +38,23 @@ Mock Vulkan properties plus gfx1103 ACO pipeline compilation (macOS, x86_64):
   python3 tools/test_mesa_vulkan_profile.py /path/to/mesa --glslang /path/to/glslangValidator
 The latter explicitly checks 8-CU HP and the unchanged 12-CU legacy default, with
 zero command submissions. It is not hardware execution or Metal testing.
+
+0008 is a plain unified diff for the Phoenix Darwin tree with the local
+B-70 fixes. After the numbered mail patches, run git apply --check and
+git apply with the absolute path to 0008-radv-darwin-retire-va-before-reuse.patch
+from the Mesa source directory. Rebuild src/amd/vulkan/libvulkan_radeon.dylib
+with Ninja. The patch changes Darwin BO teardown, transient MAP handling and
+the RADV allocation path. It does not change the kext ABI.
+
+Test the retry policy with python3 -m unittest discover -s tests -p
+test_darwin_va_retry.py from the nullarc tree (one command). On the laptop,
+run mtlprobe reuse after compute and render. It submits 400 render passes
+using five texture widths with four command buffers in flight. Inspect the
+unified log for messages beginning with "phx-va:". A busy MAP with a nonzero
+result may still recover via "alternate MAP rc=0". Check the client PID
+and the NVMTL allocation errors before treating it as fatal.
+
+0009-radv-transactional-upload.patch keeps the previous upload buffer intact
+on mapping failure and rejects further uploads to a failed command buffer.
+Run python3 -m unittest discover -s tests -p test_radv_upload.py with MESA_SRC
+pointing to the Mesa source tree before applying 0009.

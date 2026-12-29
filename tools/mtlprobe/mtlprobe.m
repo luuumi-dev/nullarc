@@ -3,6 +3,22 @@
 //   -o mtlprobe mtlprobe.m
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <unistd.h>
+#include <time.h>
+
+// MTLPROBE_TRACE=1 separates idle after completion from pool drain and exit.
+// Stream stdout over SSH so the last checkpoint survives a laptop reset.
+static BOOL trace;
+static void checkpoint(const char *phase, NSArray *resources) {
+    if (!trace) return;
+    __attribute__((objc_precise_lifetime)) NSArray *held = resources;
+    printf("%lld pid=%d %s (held=%lu)\n", (long long)time(NULL), getpid(), phase,
+           (unsigned long)held.count);
+    if (held) {
+        sleep(30);
+        printf("%lld releasing references\n", (long long)time(NULL));
+    }
+}
 
 static NSString *const kSrc =
     @"#include <metal_stdlib>\n"
@@ -48,7 +64,19 @@ static int renderTest(id<MTLDevice> dev) {
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
     [re setRenderPipelineState:ps];
-    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (getenv("PHX_BIND_BENCH")) {
+        id<MTLTexture> a = [dev newTextureWithDescriptor:td];
+        id<MTLTexture> b = [dev newTextureWithDescriptor:td];
+        if (!a || !b) return 14;
+        NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+        for (unsigned j = 0; j < 256; ++j) {
+            [re setFragmentTexture:(j & 1) ? a : b atIndex:7];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        printf("encode_us=%.0f\n", ([NSDate timeIntervalSinceReferenceDate] - start)*1e6);
+    } else {
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
     [re endEncoding];
     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
     [be copyFromTexture:rt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
@@ -64,10 +92,52 @@ static int renderTest(id<MTLDevice> dev) {
     }
     printf("pixels: red %lu blue %lu other %lu (expect ~32896 red, ~32640 blue); corners: TL 0x%08x BL 0x%08x BR 0x%08x\n",
            (unsigned long)red, (unsigned long)blue, (unsigned long)other, px[0], px[(H - 1) * W], px[H * W - 1]);
-    return (red > 30000 && blue > 30000) ? 0 : 14;
+    BOOL pass = cb.status == MTLCommandBufferStatusCompleted && !cb.error &&
+                !other && red > 30000 && blue > 30000;
+    if (trace && pass) checkpoint("render complete", @[dev, q, cb, ps, rt, out]);
+    return pass ? 0 : 14;
 }
 
-int main(int argc, char **argv) {
+// Cycle compositor-sized render targets with up to four submissions outstanding.
+static int textureReuseTest(id<MTLDevice> dev) {
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    if (!queue) return 1;
+    const NSUInteger widths[] = {682, 2880, 166, 408, 84};
+    id<MTLCommandBuffer> pending[4] = {nil};
+    for (unsigned i = 0; i < 400; ++i) @autoreleasepool {
+        unsigned slot = i % 4;
+        if (pending[slot]) {
+            [pending[slot] waitUntilCompleted];
+            if (pending[slot].status != MTLCommandBufferStatusCompleted) return 2;
+            pending[slot] = nil;
+        }
+        NSUInteger width = widths[i % 5];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:width height:60 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        if (!tex) { printf("allocation failed at %u width %lu\n", i, (unsigned long)width); return 3; }
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.3, 0.4, 1);
+        pending[slot] = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [pending[slot] renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return 4;
+        [enc endEncoding];
+        [pending[slot] commit];
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        [pending[i] waitUntilCompleted];
+        if (pending[i].status != MTLCommandBufferStatusCompleted) return 5;
+    }
+    puts("texture reuse: 400/400 completed");
+    return 0;
+}
+
+static int runProbe(int argc, char **argv) {
     @autoreleasepool {
         NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
         printf("devices: %lu\n", (unsigned long)all.count);
@@ -82,6 +152,7 @@ int main(int argc, char **argv) {
         printf("using %s\n", dev.name.UTF8String);
         if (argc > 1 && !strcmp(argv[1], "list")) return 0;
 
+        if (argc > 1 && !strcmp(argv[1], "reuse")) return textureReuseTest(dev);
         if (argc > 1 && !strcmp(argv[1], "render")) return renderTest(dev);
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:kSrc options:nil error:&err];
@@ -107,6 +178,20 @@ int main(int argc, char **argv) {
         for (NSUInteger i = 0; i < n; i++) ok += o[i] == (uint32_t)(i * 0x9E3779B1u + 7u);
         printf("results: %lu/%lu correct (out[1]=0x%08x, expected 0x%08x)\n", (unsigned long)ok, (unsigned long)n, o[1],
                (uint32_t)(0x9E3779B1u + 7u));
-        return ok == n ? 0 : 4;
+        BOOL pass = ok == n && cb.status == MTLCommandBufferStatusCompleted && !cb.error;
+        if (trace && pass) checkpoint("compute complete", @[dev, q, cb, ps, buf]);
+        return pass ? 0 : 4;
     }
+}
+
+int main(int argc, char **argv) {
+    const char *flag = getenv("MTLPROBE_TRACE");
+    trace = flag && !strcmp(flag, "1");
+    if (trace) setbuf(stdout, NULL);
+    checkpoint("before enumeration", nil);
+    int rc = runProbe(argc, argv);
+    checkpoint("pool drained", nil);
+    if (trace && !rc) sleep(15);
+    checkpoint("returning from main", nil);
+    return rc;
 }

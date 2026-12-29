@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisplayProductName</key>
+	<string>ATNA40YK20</string>
+	<key>DisplayProductID</key>
+	<integer>16799</integer>
+	<key>DisplayVendorID</key>
+	<integer>19587</integer>
+	<key>DisplayPixelDimensions</key>
+	<data>AAALQAAABwg=</data>
+	<key>target-default-ppmm</key>
+	<real>9.6</real>
+	<key>scale-resolutions</key>
+	<array>
+		<data>AAAJAAAABaAAAAAB</data>
+		<data>AAAJAAAABaAAAAABACAAAA==</data>
+		<data>AAAKAAAABkAAAAAB</data>
+		<data>AAAKAAAABkAAAAABACAAAA==</data>
+		<data>AAALQAAABwgAAAAB</data>
+		<data>AAALQAAABwgAAAABACAAAA==</data>
+		<data>AAANIAAACDQAAAAB</data>
+		<data>AAANIAAACDQAAAABACAAAA==</data>
+		<data>AAAPAAAACWAAAAAB</data>
+		<data>AAAPAAAACWAAAAABACAAAA==</data>
+	</array>
+</dict>
+</plist>

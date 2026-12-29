@@ -44,4 +44,32 @@ int main() {
     bad=mode; bad.hTotal=32769;
     r=phxdcn314::modeset(ctx,bad,kDml60,phxdmubcmd::Signal::Hdmi);
     assert(r.frontEnd==phxdcn314::Result::BadPlan && fake.writes==0);
+
+    // A complete path: DMUB ready. Without the OTG lock nothing is written and the pipe stays blanked.
+    struct RegFake { unsigned writes=0, delays=0; struct { uint32_t a, v; } r[4]; unsigned n=0; };
+    auto rr=[](void *p, uint32_t a) { auto *f=static_cast<RegFake *>(p); for (unsigned i=0;i<f->n;i++) if (f->r[i].a==a) return f->r[i].v; return 0u; };
+    auto rw=[](void *p, uint32_t, uint32_t) { static_cast<RegFake *>(p)->writes++; };
+    auto rv=[](void *, uint64_t) { return 0u; };
+    auto rwv=[](void *p, uint64_t, uint32_t) { static_cast<RegFake *>(p)->writes++; };
+    auto rd=[](void *p, unsigned) { static_cast<RegFake *>(p)->delays++; };
+    RegFake full;
+    full.r[full.n++]={phxdcn314::kDmcubScratch0.addr, 3};                      // dal_fw | mailbox_rdy
+    full.r[full.n++]={phxdcn314::kDmcubEnable.addr, phxdcn314::kDmcubEnable.mask};
+    phxdcn314::Io fio{rr,rw,rd,&full};
+    phxdmubinbox::Io fdio{rr,rw,rv,rwv,rd,&full};
+    phxdmubinbox::Inbox inbox1{}; inbox1.capacity=128;
+    phxdcn314::DpmsCtx c1(fio,fdio,&inbox1,phxdmubcmd::Signal::Dvi,148500);
+    auto locked=phxdcn314::modeset(c1,mode,kDml60,phxdmubcmd::Signal::Hdmi);
+    assert(locked.timingOk && locked.frontEnd==phxdcn314::Result::LockTimeout && !locked.unblanked);
+    // Lock granted but VACTIVE never observed: the plan was written, so the frame is unblanked and the timeout reported.
+    full.r[full.n++]={phxdcn314::kOtgLockStatus.addr, 0xffffffffu};
+    phxdmubinbox::Inbox inbox2{}; inbox2.capacity=128;
+    phxdcn314::DpmsCtx c2(fio,fdio,&inbox2,phxdmubcmd::Signal::Dvi,148500);
+    auto vto=phxdcn314::modeset(c2,mode,kDml60,phxdmubcmd::Signal::Hdmi);
+    assert(vto.timingOk && vto.frontEnd==phxdcn314::Result::VactiveTimeout && vto.unblanked);
+    full.r[full.n++]={phxdcn314::kOtgVActiveDisp.addr, 0xffffffffu};
+    phxdmubinbox::Inbox inbox3{}; inbox3.capacity=128;
+    phxdcn314::DpmsCtx c3(fio,fdio,&inbox3,phxdmubcmd::Signal::Dvi,148500);
+    auto ok=phxdcn314::modeset(c3,mode,kDml60,phxdmubcmd::Signal::Hdmi);
+    assert(ok.timingOk && ok.frontEnd==phxdcn314::Result::Ok && ok.unblanked);
 }

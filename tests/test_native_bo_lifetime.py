@@ -1,4 +1,4 @@
-"""Execute the actual native BO-free and idle-wait methods against kernel stubs."""
+"""Execute the actual native BO-free, deferred-retirement and VMID-release methods against kernel stubs."""
 import pathlib
 import subprocess
 import tempfile
@@ -19,67 +19,109 @@ def method(source, signature):
 
 
 class NativeLifetimeTest(unittest.TestCase):
-    def test_real_bo_free_preserves_live_resources(self):
+    def test_real_bo_free_defers_memory_until_fence(self):
         source = (ROOT / 'src/phxbringup/PhxBringup.cpp').read_text()
         code = r'''
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 using IOReturn = int;
+using SInt64 = long long;
 constexpr int kIOReturnBadArgument=1, kIOReturnNotFound=2, kIOReturnBusy=3, kIOReturnSuccess=0;
-constexpr int kMaxMaps=1;
+constexpr int kIOReturnNotReady=5;
+constexpr int kMaxMaps=2, kMaxDeferredBos=2, PHXN_MAX_BOS=2;
+constexpr uint32_t PHXN_PLACED_HI_POOL=1;
+enum { TR_FREE_REQUEST=4, TR_DEFERRED=5, TR_DESTROY=6 };
+SInt64 gHostUsedTotal=0, gGttUsedTotal=0, gHiUsedTotal=0, gVisUsedTotal=0, gMapSlotsUsed=0;
+SInt64 gDeferredBytes=0, gDeferredSlotsUsed=0, gDeferredHwm=0, gDeferredFull=0, gLiveBos=1;
+SInt64 gUnmapFreedCtx=0, gUnmapHeld=0;
+uint64_t mach_absolute_time() { return 100; }
+SInt64 OSAddAtomic64(SInt64 delta, volatile SInt64 *value) { return __sync_add_and_fetch(value, delta); }
+template<class... T> void IOLog(const char *, T...) {}
+template<class... T> void phxTrace(T...) {}
+template<class... T> void phxDefTrace(T...) {}
+struct Memory { unsigned releases=0, completes=0; void release() { releases++; } void complete() { completes++; } };
 struct IOExternalMethodArguments { uint64_t scalarInput[1]; };
 bool shape(IOExternalMethodArguments *, int, int, int, int) { return true; }
-unsigned sleeps;
-void IOSleep(unsigned) { sleeps++; }
 struct Owner {
-    uint64_t retired=0, after=~0ull;
+    uint64_t retired=0;
     unsigned unmaps=0;
-    uint64_t gpuRetired() { return sleeps >= after ? 7 : retired; }
-    bool healthy=true;
-    bool vmHealthy() const { return healthy; }
+    uint64_t gpuRetired() { return retired; }
     int unmapError=0;
     int vmUnmap(uint32_t, uint64_t, uint64_t) { unmaps++; return unmapError; }
+    bool vmCtxGone(uint32_t) const { return false; }
+    bool releaseMemory(uint64_t h) { reinterpret_cast<Memory *>(static_cast<uintptr_t>(h))->release(); return true; }
 };
 struct IOAccelPhxNativeClient {
-    struct Bo { bool host=false; uint32_t domain=2, bits=0; uint64_t size=8; bool live=true; } bo;
-    struct Map { bool used=true; uint32_t handle=1; uint64_t va=4096, size=4096; } maps[1];
+    struct Bo { Memory *md=nullptr; uint64_t size=0; uint32_t domain=2, bits=0; uint8_t *kva=nullptr; bool host=false; uint32_t gen=1; } storage[2]; Bo *bos=storage;
+    uint32_t pendingUnmaps=0;
+    bool retireMappings(uint64_t);
+    struct Map { bool used=false; uint32_t handle=0; uint64_t va=0, size=0, off=0; uint32_t flags=0; uint64_t retireSeq=0; } records[kMaxMaps]; Map *maps=records;
+    struct DeferredBo { bool used=false, host=false; Memory *md=nullptr; uint64_t va=0, size=0, seq=0, ts=0; uint32_t domain=0, bits=0, vmid=0; } deferred[kMaxDeferredBos];
     Owner *owner;
-    uint64_t lastSeq=7, hostUsed=8, gttUsed=8, hiUsed=8, visUsed=8;
+    uint32_t cid=1;
+    uint64_t lastSeq=7, hostUsed=0, gttUsed=8, hiUsed=0, visUsed=0;
     uint32_t vmid=1;
-    unsigned releases=0, fences=0;
-    Bo *findBo(uint32_t h) { return h==1 && bo.live ? &bo : nullptr; }
-    void boRelease(Bo &b) { releases++; b.live=false; }
-    void retireFences(uint64_t) { fences++; }
-    bool waitIdle();
+    Bo *findBo(uint32_t h) { return h==1 && bos[1].md ? &bos[1] : nullptr; }
+    void boRelease(Bo &b) { if (b.host) b.md->complete(); b.md->release(); b=Bo{}; }
+    unsigned deferredCount=0;
+    void reclaimBeforeAllocation();
+    void retireDeferred(uint64_t);
+    void retireFences(uint64_t retired, bool=true) { retireDeferred(retired); }
+    void freeAll();
     IOReturn doBoFree(IOExternalMethodArguments *);
 };
-constexpr uint32_t PHXN_PLACED_HI_POOL=1;
 '''
-        code += method(source, 'bool IOAccelPhxNativeClient::waitIdle()')
+        code += method(source, 'bool IOAccelPhxNativeClient::retireMappings(')
+        code += method(source, 'void IOAccelPhxNativeClient::reclaimBeforeAllocation(')
+        code += method(source, 'void IOAccelPhxNativeClient::retireDeferred(')
+        code += method(source, 'void IOAccelPhxNativeClient::freeAll(')
         code += method(source, 'IOReturn IOAccelPhxNativeClient::doBoFree(')
         code += r'''
 int main() {
-    Owner owner;
-    IOAccelPhxNativeClient client; client.owner=&owner;
+    Owner owner; Memory memory;
+    IOAccelPhxNativeClient client; client.owner=&owner; client.bos[1]={&memory,8,2,0,nullptr,false,1};
+    client.maps[0]={true,1,4096,4096,0,0,7};
+    client.maps[1]={true,1,8192,4096,0,0,7};
+    client.pendingUnmaps=2;
+    gMapSlotsUsed=2;
     IOExternalMethodArguments args{{1}};
+    /* fence still in flight: refuse so RADV's MEM-1 pending list keeps the wrapper and its VA reservation */
     assert(client.doBoFree(&args)==kIOReturnBusy);
-    assert(sleeps==5000 && client.bo.live && client.maps[0].used);
-    assert(!client.releases && !owner.unmaps && client.gttUsed==8 && !client.fences);
-    owner.after=sleeps+3;
+    assert(client.bos[1].md==&memory && !memory.releases && owner.unmaps==0 && client.gttUsed==8);
+    assert(client.maps[0].used && client.maps[0].handle==1 && client.maps[0].retireSeq==7 && client.pendingUnmaps==2);
+    /* fence retired but the TLB flush fails: the mapping stays held and the free stays refused */
+    owner.retired=7; owner.unmapError=4;
+    assert(client.doBoFree(&args)==kIOReturnBusy);
+    assert(client.bos[1].md==&memory && client.maps[0].used && gMapSlotsUsed==2 && memory.releases==0);
+    /* flush succeeds: mappings retire, then the BO is released */
+    owner.unmapError=0;
     assert(client.doBoFree(&args)==kIOReturnSuccess);
-    assert(!client.bo.live && !client.maps[0].used && client.gttUsed==0);
-    assert(client.releases==1 && owner.unmaps==1 && client.fences==1);
+    assert(owner.unmaps==3 && !client.pendingUnmaps && !gMapSlotsUsed);
+    assert(!client.maps[0].used && !client.maps[1].used);
+    assert(memory.releases==1 && !client.bos[1].md && client.gttUsed==0);
     assert(client.doBoFree(&args)==kIOReturnNotFound);
-    owner.healthy=false;
-    assert(!client.waitIdle());
-    owner.healthy=true;
-    client.lastSeq=0;
-    unsigned before=sleeps;
-    assert(client.waitIdle() && sleeps==before);
-    IOAccelPhxNativeClient failed; failed.owner=&owner;
+
+    IOAccelPhxNativeClient immediate; immediate.owner=&owner; immediate.lastSeq=0;
+    OSAddAtomic64(1, &gLiveBos);
+    immediate.bos[1]={&memory,8,2,0,nullptr,false,2};
+    immediate.maps[0]={true,1,8192,4096,0,0};
+    ++gMapSlotsUsed;
     owner.unmapError=4;
-    assert(failed.doBoFree(&args)==4 && failed.bo.live && failed.maps[0].used);
-    assert(failed.gttUsed==8 && !failed.releases);
+    assert(immediate.doBoFree(&args)==kIOReturnBusy && immediate.bos[1].md==&memory && immediate.maps[0].used);
+    assert(memory.releases==1 && immediate.gttUsed==8);
+    owner.unmapError=0;
+    assert(immediate.doBoFree(&args)==kIOReturnSuccess);
+    assert(!immediate.bos[1].md && !immediate.maps[0].used && memory.releases==2);
+    assert(gMapSlotsUsed==0);
+    IOAccelPhxNativeClient close; close.owner=&owner;
+    close.maps[0]={true,1,4096,4096,0,0};
+    close.maps[1]={true,0,8192,4096,0,0,8};
+    gMapSlotsUsed=2; close.pendingUnmaps=1;
+    close.vmid=0; // vmidFree already retired the entire address space
+    unsigned calls=owner.unmaps;
+    close.freeAll(); close.freeAll();
+    assert(owner.unmaps==calls && !gMapSlotsUsed && !close.pendingUnmaps);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,6 +240,7 @@ struct PhxBringup {
     uint64_t gpuRetiredLocked() const { assert(gpuLock->held); return retired; }
     VmCtx *vmCtx(uint32_t handle) { return handle==1 && vm[0].busy ? vm : nullptr; }
     bool vmFlushTlb(uint32_t) { assert(gpuLock->held); tlb++; return true; }
+    void trimTables(VmCtx&,bool){assert(tlb==1);}
     bool vmidFree(uint32_t, uint64_t);
 };
 '''
@@ -241,13 +284,18 @@ template<class... T> void IOLog(const char *, T...) {}
 struct Lock { bool held=false; };
 void IOLockLock(Lock *l) { assert(!l->held); l->held=true; }
 void IOLockUnlock(Lock *l) { assert(l->held); l->held=false; }
+uint64_t mach_absolute_time() { return 100; }
 struct Memory {
     alignas(8) uint8_t bytes[4096]{};
     uintptr_t getVirtualAddress() { return reinterpret_cast<uintptr_t>(bytes); }
     uint64_t getLength() { return sizeof(bytes); }
 };
+#include "phxbringup/PhxVramRegistry.h"
 struct PhxBringup {
     using GpuQueue=PhxGpuQueue;
+    PhxVramRegistry vramPlan{};
+    bool allowPublish=true;
+    bool publishVram(const PhxVramRegistry &) { assert(gpuLock->held); return allowPublish; }
     Memory memory, doorbell;
     Memory *fbAper=&memory, *doorbellMap=&doorbell, *mmio=&memory;
     uint64_t fbMcBase=1, fbAperLen=4096, gSeq=7;
@@ -272,6 +320,16 @@ int main() {
     assert(q.tail==1 && q.fseq[0]==7 && q.ready && !owner.gpuLock->held);
     uint64_t done=7; std::memcpy(owner.memory.bytes+1536,&done,8);
     assert(owner.adoptQueue(in)==0 && q.ready && !q.tail && q.ringDw==256);
+    assert(owner.vramPlan.count==3 && !owner.gpuLock->held);
+    assert(owner.adoptQueue(in)==0 && owner.vramPlan.count==3);
+    in[5]=1537;
+    assert(owner.adoptQueue(in)==kIOReturnBusy && !owner.gq[1].ready);
+    in[5]=1024;
+    assert(owner.adoptQueue(in)==kIOReturnBusy && q.fenceOff==1536);
+    owner.allowPublish=false;
+    in[5]=2048;
+    assert(owner.adoptQueue(in)==kIOReturnBusy && q.fenceOff==1536 && owner.vramPlan.count==3);
+    in[5]=1536;
     in[0]=~0ull-255;
     assert(owner.adoptQueue(in)==kIOReturnBadArgument && q.ringDw==256);
     in[0]=0;

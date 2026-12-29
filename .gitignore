@@ -39,3 +39,12 @@ VFCT.bin
 
 # Local agent notes with credentials (see CLAUDE.md)
 CLAUDE.local.md
+
+# Private hardware captures and local build outputs
+/artifacts/
+/backups/
+/diagnostics/
+/*.bundle
+/src/nmplugin/NVMTLDriver.new
+/src/phxaccel/build*/
+/src/phxbringup/build*/
