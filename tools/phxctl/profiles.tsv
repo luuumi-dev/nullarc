@@ -1,0 +1,6 @@
+# profile<TAB>components<TAB>mode-policy<TAB>activation
+off	firmware framebuffer / Apple IONDRV	GPU orchestration disabled	OpenCore boot arguments and kext set are external
+bringup-diagnostic	PhxBringup diagnostics / firmware display	GPU clients and GPU-copy disabled	OpenCore kext set is external; phxboot performs diagnostic bring-up
+display-only	PhxBringup + PhxAccel display frontend	Metal client allow-list restricted; CPU scanout	OpenCore kext set is external; phxboot applies display-only policy
+full-accel	PhxBringup + PhxAccel + NVMTLDriver + RADV	GPU rendering and requested present path	OpenCore kext set is external; phxboot applies full acceleration policy
+recovery-framebuffer	Recovery IOGraphics frontend adapter + PhxDisplay contract	Framebuffer only; Recovery GPU compute disabled	Recovery KC integration is not present in this host build
