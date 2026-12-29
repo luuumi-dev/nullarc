@@ -10,6 +10,11 @@ G=/Users/Shared/gpu; export HOME=/Users/Shared
 LOG=/var/log/phxboot.log; MARK=/var/db/phxboot.pending; OFF=$G/phxboot-off
 ALLOW=/Library/GPUBundles/nvmtl-allow.txt; DR=/Library/Logs/DiagnosticReports
 exec >>"$LOG" 2>&1
+# A clean shutdown or logout reaches this script as SIGTERM (launchd stops local.phxboot), while a hang sends nothing at
+# all: the marker then survives a hard power-off, exactly as the fail-safe expects. Without this trap a normal shutdown
+# inside the bring-up/arming window also leaves the marker behind, and the next boot writes the kill switch and leaves
+# the GPU off with nothing actually stuck (issue #92).
+trap 'echo "terminated during the run: marker cleared"; rm -f "$MARK"; sync; exit 0' TERM INT HUP
 echo "== $(date '+%F %T') phxboot"
 release() { sysctl -w debug.phxfb_hold=0 >/dev/null 2>&1; }
 # NVRAM changes reach flash on a clean shutdown only, unless forced: the arming written after a good boot was lost when
@@ -23,7 +28,7 @@ apps_only() { printf '# phxboot: Metal for the built-in test tools only\n' > $AL
 # iconservicesagent was denied once too, for flat yellow/green icons; that was the plugin's storage-texture aliasing
 # (fixed 2026-10-21).
 DENY="mediaanalysisd photoanalysisd Spotlight"
-all_apps() { { printf '# phxboot: Metal for every app%s\n' "$1"; for d in $DENY; do printf -- '-%s\n' "$d"; done
+all_apps() { { printf '# phxboot: Metal for every app%s\n' "$1"; for d in $DENY; do printf -- '-%s\n' $d; done
                printf '*\n'; [ -z "$2" ] || printf '%s\n' "$2"; } > $ALLOW; }
 # PhxAMDFB without the arming leaves the panel black: give up on M2 (until $G/phxboot-m2 is put back) and reboot into
 # the firmware framebuffer
