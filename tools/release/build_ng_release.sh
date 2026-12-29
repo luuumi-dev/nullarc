@@ -137,6 +137,17 @@ cp "$R/docs/INSTALL.md" "$R/docs/INSTALL_RU.md" "$R/LICENSE" "$R/THIRD_PARTY_NOT
 cp -R "$R/LICENSES" "$P/LICENSES"
 find "$P" -name '.DS_Store' -delete 2>/dev/null || true
 
+# Normalize archive permissions: installed system files must be readable by users and WindowServer.
+find "$P" -type d -exec chmod 755 {} +
+find "$P" -type f -exec chmod 644 {} +
+chmod 755 "$P/install.sh" "$P/uninstall.sh" "$P"/gpu/*.sh "$P"/gpu/phxctl/phxctl "$P"/gpu/phxctl/mesboot
+chmod 755 "$P/EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup"
+chmod 755 "$P/Library/Extensions/PhxAccel.kext/Contents/MacOS/PhxAccel"
+chmod 755 "$P"/PhxGPU/nvmtl/libvulkan*.dylib
+chmod 755 "$P"/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver \
+          "$P"/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/*.dylib \
+          "$P"/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/air-runtime/*.dylib
+
 cat > "$P/README.txt" <<'EOF'
 nullarc-ng — AMD Radeon 780M driver stack for macOS Tahoe
 

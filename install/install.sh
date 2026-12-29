@@ -363,6 +363,7 @@ fi
 rm -rf /Library/Extensions/PhxAccel.kext
 ditto "$SRC/Library/Extensions/PhxAccel.kext" /Library/Extensions/PhxAccel.kext
 chown -R root:wheel /Library/Extensions/PhxAccel.kext
+chmod -R go+rX /Library/Extensions/PhxAccel.kext
 chmod -R go-w /Library/Extensions/PhxAccel.kext
 BK="$G/backup" "$G/kinst.sh"
 
@@ -381,6 +382,8 @@ for n in NVMTLDriver.bundle nvmtl; do
     rm -rf "$H/.$n.old.$TS"
 done
 chown -R root:wheel "$H"
+chmod -R go+rX "$H"
+chmod -R go-w "$H"
 codesign --force --sign - "$H/NVMTLDriver.bundle" >/dev/null 2>&1 || die "cannot sign NVMTLDriver.bundle"
 codesign --verify --strict "$H/NVMTLDriver.bundle" || die "plugin signature verification failed"
 if ! codesign --verify --strict "$H/nvmtl/libvulkan_radeon.dylib" >/dev/null 2>&1; then
