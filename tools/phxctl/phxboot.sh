@@ -10,6 +10,11 @@ G=/Users/Shared/gpu; export HOME=/Users/Shared
 LOG=/var/log/phxboot.log; MARK=/var/db/phxboot.pending; OFF=$G/phxboot-off
 ALLOW=/Library/GPUBundles/nvmtl-allow.txt; DR=/Library/Logs/DiagnosticReports
 exec >>"$LOG" 2>&1
+# A clean shutdown or logout reaches this script as SIGTERM (launchd stops local.phxboot), while a hang sends nothing at
+# all: the marker then survives a hard power-off, exactly as the fail-safe expects. Without this trap a normal shutdown
+# inside the bring-up/arming window also leaves the marker behind, and the next boot writes the kill switch and leaves
+# the GPU off with nothing actually stuck (issue #92).
+trap 'echo "terminated during the run: marker cleared"; rm -f "$MARK"; sync; exit 0' TERM INT HUP
 echo "== $(date '+%F %T') phxboot"
 release() { sysctl -w debug.phxfb_hold=0 >/dev/null 2>&1; }
 # NVRAM changes reach flash on a clean shutdown only, unless forced: the arming written after a good boot was lost when
