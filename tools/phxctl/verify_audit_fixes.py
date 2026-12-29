@@ -2,7 +2,11 @@
 """Direct source-level evidence that every 780M-Audit defect and the V2-V5 VCN implementation items are addressed."""
 import sys, pathlib
 root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2])
-mesa = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else root / '../../../mesa-phoenix')
+if len(sys.argv) > 2:
+    mesa = pathlib.Path(sys.argv[2])
+else:
+    candidates = [root / '../mesa-phoenix', root / '../../../mesa-phoenix']
+    mesa = next((p for p in candidates if p.exists()), candidates[0])
 
 def rd(p): return (root / p).read_text() if (root / p).exists() else (mesa / p).read_text()
 checks = {

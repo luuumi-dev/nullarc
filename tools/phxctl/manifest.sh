@@ -15,7 +15,7 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 mode=${1:-local}
 host=${2:-}
-if [ "$mode" != local ]; then : "${host:?provide user@host}"; fi
+if [ "$mode" = remote ] || [ "$mode" = check ]; then : "${host:?provide user@host}"; fi
 
 inputs=(
     src/phxbringup/PhxBringup.cpp

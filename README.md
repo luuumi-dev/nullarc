@@ -1,12 +1,33 @@
 # nullarc-ng
 
-**Next-generation AMD Radeon 780M driver stack for macOS Tahoe**
+**AMD Radeon 780M driver stack for macOS Tahoe**
 
 [English](README.md) | [Русский](README_RU.md)
 
-A Radeon 780M fork of [nullarc](https://github.com/luuumi-dev/nullarc/tree/e1bbe9d0). Upstream already ran Metal over Mesa RADV and composited the desktop at 120 Hz. We brought that stack to the **Lenovo IdeaPad Pro 5 83D3** with a Ryzen 7 8845H, 2880×1800 OLED and macOS Tahoe 26.7.1. Most of our work concerns how frames reach the panel and how the driver manages GPU memory.
+A Radeon 780M fork of [nullarc](https://github.com/luuumi-dev/nullarc/tree/e1bbe9d0). Upstream already ran Metal over Mesa RADV and composited the desktop at 120 Hz. We brought that stack to the **Lenovo IdeaPad Pro 5 83D3** (Ryzen 7 8845H, 2880×1800 120 Hz OLED, macOS Tahoe 26.7.1) and took it further: a full-GPU desktop, dynamic 10-bit scan-out including `l10r`, GPU frame copies with display latch checks, Safari stability fixes and a host-checked VCN framework.
 
 [Lenovo 83D3 hardware captures](hardware/dumps/lenovo_83d3/) include ACPI, panel EDID, GPU topology and firmware hashes.
+
+## Release and one-command install
+
+`nullarc-ng-780M-kexts-x86_64.zip` is the complete x86_64 package: `PhxBringup.kext`, `PhxAccel.kext`, `NVMTLDriver.bundle` built from `src/nmplugin`, Mesa RADV with patches `0001`–`0009`, the Vulkan loader, ICD manifest, `nvrm610.conf`, all nine GPU firmware files, bring-up scripts, `phxctl`/`mesboot`, OpenCore samples and required-kexts list, licenses and the installer.
+
+Requirements: macOS Tahoe 26 booting with OpenCore on a Radeon 780M/760M/740M (PCI 1002:15bf/15c8/1900/164e), with Lilu, VirtualSMC and AMFIPass already working. **Back up your EFI folder first.**
+
+```sh
+unzip nullarc-ng-780M-kexts-x86_64.zip
+cd nullarc-ng
+sudo ./install.sh --check   # optional: checks only, changes nothing
+sudo ./install.sh           # installs EFI + system files; desktop composites on the 780M
+```
+
+The installer mounts the EFI partition, copies `PhxBringup.kext`, patches `config.plist` (Kernel → Add, required boot-args, `csr-active-config 7F080000`, `SecureBootModel Disabled`) with a full backup, installs the GPU firmware and boot scripts, builds `PhxAccel.kext` into the Auxiliary kernel collection, installs the Metal plugin and RADV, and arms `nvram phxfb-boot=1` for WindowServer.
+
+**Before rebooting, enable automatic login** (System Settings → Users & Groups): the GPU login window can be black. If macOS asks to allow the kext, open System Settings → Privacy & Security, allow it and reboot again. Check `/var/log/phxboot.log` ends with `done` and `sysctl debug.nvaccel_iop_ok` grows while the screen changes.
+
+`--apps-only` keeps WindowServer on the firmware framebuffer (Metal in apps only); `--no-efi` skips OpenCore. Full instructions: [English](docs/INSTALL.md) · [Русский](docs/INSTALL_RU.md). Remove with `sudo ./uninstall.sh`.
+
+> `amfi=0x80` disables library validation system-wide: FairPlay video (Apple TV+, Netflix in Safari) stops working and some apps may refuse to run. The package does not include Lilu, VirtualSMC or AMFIPass. System sleep / S4 hibernation and hardware VCN decode are not working yet.
 
 ## Changes since e1bbe9d0
 
@@ -23,118 +44,35 @@ We added **27 files** under `src/` and changed **22 of the original 140**, compa
 
 Upstream reports 116–120 FPS on the Firebat U6C at 2560×1600. We measured 119.1 FPS in a scrolling workload on the Lenovo. Different machines and workloads preclude a percentage speedup claim.
 
-**Builds.** The experimental x86_64 ZIP contains PhxBringup and PhxAccel only. Metal also requires matching NVMTLDriver, RADV, firmware and bring-up tools.
-
----
-
 ## What we achieved
 
-### A working, fast 780M desktop on a real laptop
-
-- WindowServer composites on the 780M at the panel refresh rate.
-- A 260-card CoreAnimation scroll stress page measured **119.1 fps out of 120**
-  (avg 8.40 ms, p95 10 ms, p99 11 ms, max 19 ms).
-
-### Dynamic 10-bit scan-out — including `l10r`
-
-- The display surface can switch to 10-bit `l10r` (ARGB2101010) at runtime.
-- The plugin now passes the copied surface pixel format with the flip
-  (`0x102`), and `PhxAMDFB` programs HUBP `DCSURF_SURFACE_CONFIG`
-  (`b + 0x05e5`) in the same flip as the address:
-  - `BGRA` → ARGB8888 (`0x08`)
-  - `l10r` → ARGB2101010 (`0x0A`)
-- Result: no rainbow bands, no CPU 10→8-bit narrowing, and no stall when
-  WindowServer switches colour-management modes. The CPU fallback still
-  narrows to 8-bit and declares its format explicitly.
-
-### GPU scan-out pipeline
-
-- Double-buffered carve-out in the display arena, written by the GPU and
-  flipped to HUBP by the userspace plugin.
-- Raw **PM4 DMA_DATA** frame copies through `nvmtl_cpdma.c` — no RADV
-  submission/fence dependency on the frame path.
-- Measured **~1.3 ms** per full 2880×1800 frame (20.7 MB), with
-  `flips_err 0` in live runs.
-- Surface-ID matching against the display pipe, source page import cache,
-  VBL-aligned flip option, latch wait, self-check of landed DMA windows,
-  heartbeat/deadline handshake, and automatic fallback to the CPU path.
-
-### Stability and performance fixes from the 780M-Audit
-
-The full 28-item 780M-Audit register is closed: **8 Metal, 7 memory,
-6 display, 6 power, 1 video** findings.
-
-Highlights:
-- Fixed visible VRAM pool exhaustion (GPU-only images now use the high
-  pool; descriptor-pool OOM eliminated).
-- Fixed WebKit/Safari black tiles: `pendingUnmaps` lifetime, `doBoFree`
-  Busy handling, and scan-out memory type colliding with BO handles
-  (multiplexed scan-out memory is now above `0x1000`).
-- Fixed the 10-bit `l10r` output freeze while keeping the GPU path.
-- Added `VkImage` park/reuse (64 entries / 64 MiB) and reduced texture
-  churn.
-- Replaced busy-spin waits with scheduler-friendly sleep
-  (`IOLockSleepDeadline` / `IOSleep` slices), reducing system CPU.
-- Fixed BO lifetime/VA reuse, deferred BO frees, upload handling, timeline
-  signal reservation, and command-buffer initialisation failures.
-
-### Mesa / RADV fixes ready for upstream
-
-- Patches `0001`–`0009` in `mesa-patches-phoenix/`.
-- The generic Darwin/RADV fixes are isolated in a clean PR branch
-  (`pr/darwin-radv-lifetime-fixes`):
-  - BO lifetime, EBUSY deferred frees, handle unpublish ordering, retry of
-    transient MAP failures, alternate VA allocation;
-  - timeline signal pre-reservation before submission;
-  - transactional command-buffer uploads and failure-safe command-buffer
-    creation;
-  - honest VCN caps/ring/firmware reporting until the engine passes its
-    self-test.
-
-### VCN 4.x video: host-checked V2–V5 framework
-
-- Versioned video ABI (`src/phxvideo/PhxVideoABI.h`), selectors 40–43.
-- `PhxVcnProfile` / `PhxVcnFirmwarePlan` / `PhxVcnEnginePlan`:
-  exact version matching, firmware header/SHA-256 checks, non-overlapping
-  memory placement against TMR/framebuffer/rings.
-- `phx::vcn::Engine` state machine with held-memory fault handling and
-  64-bit `FenceExtender`.
-- NV12/P010 surface validation, packet ordering, and `SessionQueue`
-  semantics (single terminal result, drain/reset/reconfigure rules).
-- `tools/vcnprobe` and MediaExtension SDK audit notes.
-- Hardware VCN bring-up is deliberately **not** claimed yet: caps stay
-  zero and video selectors return empty/Unsupported until the engine
-  passes a real hardware self-test.
-
-### Verification, tooling and documentation
-
-- `make -B test-offline`: **PASS** — **114 Python tests across 23 suites,
-  23 C++ test binaries, 225 profile/mode/scenario matrix rows**.
-- `python3 tools/phxctl/verify_audit_fixes.py`: **ALL PASS**.
-- Deployment scripts stage, sign, verify, and back up kexts/AuxKC/plugin
-  before replacing anything.
-- `frameprobe`, `mtlprobe` (including reuse soak), `vcnprobe`,
-  `phxctl` diagnostics, 83D3 recovery inventory and hardware/ACPI dumps.
-
----
+- **Working 780M desktop at 120 Hz.** WindowServer composites on the GPU. A 260-card CoreAnimation scroll stress page measured **119.1 fps out of 120** (avg 8.40 ms, p95 10 ms, p99 11 ms, max 19 ms).
+- **Dynamic 10-bit scan-out path, including `l10r`.** The plugin passes the copied surface pixel format with the flip (`0x102`); `PhxAMDFB` programs HUBP `DCSURF_SURFACE_CONFIG` (`b + 0x05e5`) in the same flip as the address: BGRA → ARGB8888 (`0x08`), l10r → ARGB2101010 (`0x0A`). The CPU fallback still narrows to 8 bits and declares `0x08`. After the fix, the live GPU-copy run verified ~60 copies/s, 1.27–1.30 ms average, `flips_err 0` and rising `phxfb_latched`; a live `l10r` surface switch (HUBP `0x0A`) was not observed in that run and is still to be confirmed.
+- **GPU scan-out pipeline.** Double-buffered carve-out written by raw **PM4 DMA_DATA** through `nvmtl_cpdma.c`, with surface-ID/display-pipe matching, latch wait, DMA window self-check, heartbeat/deadline handshake and automatic CPU fallback. Measured **~1.3 ms** per 2880×1800 frame (20.7 MB), `flips_err 0`.
+- **All 28 findings of the 780M-Audit closed** (8 Metal, 7 memory, 6 display, 6 power, 1 video): visible VRAM exhaustion, WebKit/Safari black tiles (`pendingUnmaps`, `doBoFree` Busy, scan-out memory-type/handle collision), 10-bit freeze, `VkImage` park/reuse (64 entries / 64 MiB), scheduler-friendly waits, BO/VA lifetime, deferred frees, upload and timeline reservation, command-buffer init failures.
+- **Mesa fixes ready for upstream.** Patches `0001`–`0009` in `mesa-patches-phoenix/`; generic Darwin/RADV fixes isolated in the clean PR branch `pr/darwin-radv-lifetime-fixes` (BO lifetime and EBUSY frees, VA reuse, transactional uploads, failure-safe command buffers, honest VCN caps).
+- **VCN 4.x host-checked V2–V5 framework.** Versioned video ABI (selectors 40–43), profile/firmware plans with SHA-256 checks and non-overlapping memory placement, async engine state machine with 64-bit fences, NV12/P010 validation, `SessionQueue` semantics and `tools/vcnprobe`. Hardware VCN is deliberately **not claimed**: caps stay zero until a real self-test passes.
+- **Verification.** `make -B test-offline`: **PASS** — **114 Python tests across 23 suites, 23 C++ test binaries, 225 profile/mode/scenario matrix rows**. `python3 tools/phxctl/verify_audit_fixes.py`: **ALL PASS**.
 
 ## Still ahead
 
-- Hardware VCN bring-up and real H.264 decode/encode, then RADV video and
-  MediaExtension.
-- System sleep / S4 hibernation (display sleep and wake are working;
-  full system suspend is the next frontier).
-- Direct zero-copy scan-out, HDR/EDR, variable refresh, and further
-  upstreaming of the Mesa fixes.
+- Hardware VCN bring-up and real H.264 decode/encode, then RADV video and MediaExtension.
+- System sleep / S4 hibernation (display sleep and wake work; full system suspend is not solved — the DarkWake watchdog panic remains).
+- Direct zero-copy scan-out, HDR/EDR, variable refresh, external displays, and validating the stack on more than the 83D3 reference laptop.
+- Upstreaming the Mesa/Darwin fixes and the driver changes where upstream accepts them.
 
-## Verify
+## Verify and build from source
 
 ```sh
 make -B test-offline
 python3 tools/phxctl/verify_audit_fixes.py
+
+cd src/phxaccel && sh build.sh /path/to/MacKernelSDK
+cd src/phxbringup && sh build.sh /path/to/MacKernelSDK
 ```
+
+Current status and roadmap: [GOAL.md](GOAL.md). Audit notes: [docs/AUDIT_FIXES_20261217.md](docs/AUDIT_FIXES_20261217.md). Installation: [docs/INSTALL.md](docs/INSTALL.md) · [docs/INSTALL_RU.md](docs/INSTALL_RU.md).
 
 ## Credits
 
-Based on [nullarc](https://github.com/luuumi-dev/nullarc) by luuumi-dev and
-contributors. Original licensing terms remain in `LICENSE`.
+Based on [nullarc](https://github.com/luuumi-dev/nullarc) by luuumi-dev and contributors. Original licensing terms remain in `LICENSE`; see also `THIRD_PARTY_NOTICES.md` and `LICENSES/`.
