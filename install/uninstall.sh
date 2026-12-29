@@ -100,8 +100,16 @@ if find_efi; then
     OLD_KEXT="$EFI_VOL/EFI/OC/Kexts/PhxBringup.kext"
     BK="$EFI_VOL/EFI/OC/Backups/nullarc-ng-uninstall-$TS"
     mkdir -p "$BK"
-    cp -p "$CFG" "$BK/config.plist"
-    if [ -d "$OLD_KEXT" ]; then ditto "$OLD_KEXT" "$BK/PhxBringup.kext" >/dev/null 2>&1 || true; fi
+    if ! cp -p "$CFG" "$BK/config.plist"; then
+        say "  ✗ cannot back up config.plist: EFI left untouched"
+        exit 1
+    fi
+    if [ -d "$OLD_KEXT" ]; then
+        if ! ditto "$OLD_KEXT" "$BK/PhxBringup.kext" >/dev/null 2>&1; then
+            say "  ✗ cannot back up PhxBringup.kext: EFI left untouched"
+            exit 1
+        fi
+    fi
 
     removed=0
     while :; do

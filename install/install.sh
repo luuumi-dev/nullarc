@@ -131,6 +131,7 @@ patch_oc_config() {
     pb_set_string "$cfg" ":Kernel:Add:$found:ExecutablePath" "Contents/MacOS/PhxBringup" || return 1
     pb_set_string "$cfg" ":Kernel:Add:$found:PlistPath" "Contents/Info.plist" || return 1
     pb_set_string "$cfg" ":Kernel:Add:$found:MinKernel" "25.0.0" || return 1
+    pb_set_string "$cfg" ":Kernel:Add:$found:MaxKernel" "25.99.99" || return 1
 
     ensure_dict "$cfg" ":NVRAM" || return 1
     ensure_dict "$cfg" ":NVRAM:Add" || return 1
@@ -319,7 +320,8 @@ if [ "$EFI_MODE" = auto ]; then
     mkdir -p "$EFI_BACKUP" "$EFI_VOL/EFI/OC/Kexts" || die "cannot write to the EFI partition"
     cp -p "$CFG" "$EFI_BACKUP/config.plist" || die "cannot back up config.plist"
     if [ -d "$OLD_KEXT" ]; then
-        if ditto "$OLD_KEXT" "$EFI_BACKUP/PhxBringup.kext"; then HAD_KEXT=1; fi
+        ditto "$OLD_KEXT" "$EFI_BACKUP/PhxBringup.kext" || die "cannot back up the existing PhxBringup.kext; EFI untouched"
+        HAD_KEXT=1
     fi
     rm -rf "$STAGE"
     ditto "$SRC/EFI/OC/Kexts/PhxBringup.kext" "$STAGE" || die "cannot stage PhxBringup.kext"
