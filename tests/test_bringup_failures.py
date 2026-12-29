@@ -21,9 +21,16 @@ elif name=='ioreg':
     for key, value in json.loads(os.environ.get('BOOT_FB_LAYOUT','{}')).items():
         print('    \"'+key+'\" = '+str(value))
     if os.environ.get('BOOT_M2')=='1':
-        print('class '+ ('PhxAMDFB' if 'PhxAMDFB' in args else 'NMXAccel' if 'NMXAccel' in args else 'IOFramebuffer'))
+        print('<class '+ ('PhxAMDFB,' if 'PhxAMDFB' in args else 'NMXAccel' if 'NMXAccel' in args else 'IOFramebuffer'))
     else: print('class IONDRVFramebuffer')
     print('\"phx-build\" = 34')
+elif name=='sysctl':
+    if 'debug.nmxaccel_stage' in args:
+        stages=os.environ['BOOT_STAGES'].split(',')
+        count=base/'poll'
+        i=int(count.read_text()) if count.exists() else 0
+        count.write_text(str(i+1))
+        print(stages[min(i,len(stages)-1)])
 elif name=='phxctl': print('loadfw result' if args[0]=='loadfw' else 'ok')
 elif name=='mesboot': print('compute: ready')
 if command==os.environ.get('BOOT_FAIL') or (name=='phxctl' and args[0]=='loadfw' and os.environ.get('BOOT_FAIL')=='loadfw'): sys.exit(7)
@@ -32,11 +39,12 @@ if name=='kill': sys.exit(int(os.environ.get('KILL_STATUS','0')))
 
 
 class BringupFailureTest(unittest.TestCase):
-    def run_script(self, name, fail='', kill_status=0, boot_full_status=0, m2=False, arming=False, layout=None):
+    def run_script(self, name, fail='', kill_status=0, boot_full_status=0, m2=False, arming=False, layout=None, stages='9,23', auto=False):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             gpu = base / 'gpu'
             (gpu / 'phxctl').mkdir(parents=True)
+            if auto: (gpu/'phxboot-m2').touch()
             commands = base / 'bin'
             commands.mkdir()
             fake = commands / 'fake'
@@ -52,6 +60,9 @@ class BringupFailureTest(unittest.TestCase):
             path = gpu / name
             if name == 'phxboot.sh':
                 text = (ROOT / 'tools/phxctl/phxboot.sh').read_text()
+                # The launchd script resolves both commands by absolute path.
+                for command in ('sysctl', 'ioreg'):
+                    text = text.replace('/usr/sbin/' + command, str(commands / command))
                 text = text.replace('G=/Users/Shared/gpu; export HOME=/Users/Shared','G='+str(gpu))
                 text = text.replace('/var/log/phxboot.log',str(base/'boot.log'))
                 text = text.replace('/var/db/phxboot.pending',str(base/'pending'))
@@ -63,7 +74,7 @@ class BringupFailureTest(unittest.TestCase):
                 (gpu/'full.sh').write_text('echo "compute: attempted"\nexit '+str(boot_full_status)+'\n')
             result = subprocess.run(['bash', str(path),'kiqsched'],capture_output=True,text=True,timeout=10,
                                     env=dict(os.environ,PATH=str(commands)+':/usr/bin:/bin',BOOT_TEST=str(base),
-                                             BOOT_FAIL=fail,KILL_STATUS=str(kill_status),BOOT_M2=str(int(m2)),
+                                             BOOT_STAGES=stages,BOOT_FAIL=fail,KILL_STATUS=str(kill_status),BOOT_M2=str(int(m2)),
                                              BOOT_FB_LAYOUT=json.dumps(layout if layout is not None else {
                                                  'phx-fb-phys': 0x6A04000000, 'phx-fb-mc-base': 0x8000000000,
                                                  'phx-fb-size': 0x20000000, 'phx-fb-aper-len': 0x10000000})))
@@ -150,8 +161,18 @@ class BringupFailureTest(unittest.TestCase):
         self.assertEqual(rc,1)
         self.assertFalse(reached)
 
+    def test_claim_polling(self):
+        for stages, claims, success in [('9,12,,15,23', 1, True), ('9,9,23', 2, True),
+                                        ('23', 0, True), ('9,12,24', 1, False)]:
+            with self.subTest(stages=stages):
+                rc, events, reached = self.run_script('phxboot.sh', stages=stages, m2=success)
+                self.assertEqual(len([1 for n,a in events if n=='mesboot' and a==['claim']]), claims)
+                self.assertEqual(rc == 0, success)
+                self.assertEqual(reached, success)
+
     def test_success_reaches_configuration(self):
-        rc, _, reached = self.run_script('phxboot.sh')
+        # The full-accel path claims the accelerator, so the panel must be on PhxAMDFB and nmxaccel_stage must reach 23.
+        rc, _, reached = self.run_script('phxboot.sh', m2=True)
         self.assertEqual(rc,0)
         self.assertTrue(reached)
 
@@ -162,6 +183,13 @@ class BringupFailureTest(unittest.TestCase):
         self.assertEqual(len(targets),2)
         self.assertTrue(all(len(args)==1 and args[0].isdigit() and int(args[0])>0 for args in targets))
         self.assertNotEqual(targets[0],targets[1])
+
+    def test_missing_oneshot_stays_on_firmware(self):
+        rc, events, reached = self.run_script('phxboot.sh', auto=True)
+        self.assertEqual(rc, 0)
+        self.assertFalse(reached)
+        self.assertIn(['nvram', ['-d', 'phxfb-boot']], events)
+        self.assertFalse(any(name in ('mesboot', 'shutdown') for name, args in events))
 
     def test_m2_failure_reboots_without_claiming_or_rearming(self):
         rc, events, reached = self.run_script('phxboot.sh',boot_full_status=7,m2=True)

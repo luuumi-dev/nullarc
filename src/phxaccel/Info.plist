@@ -41,10 +41,8 @@
 			<key>CFBundleIdentifier</key><string>com.luuumi.PhxAccel</string>
 			<key>IOClass</key><string>NMXAccel</string>
 			<key>IOProviderClass</key><string>IOPCIDevice</string>
-			<!-- Radeon 780M / 760M / 740M (Phoenix / Hawk Point). Starts only after PhxBringup sets nmxgpu-claimed. -->
+			<!-- Radeon 780M / 760M / 740M (Phoenix / Hawk Point). Probe defers until PhxBringup sets nmxgpu-claimed. -->
 			<key>IOPCIMatch</key><string>0x19001002 0x15bf1002 0x15c81002 0x164e1002</string>
-			<!-- never at boot: PhxBringup sets this on the PCI device (selector 113) once the GPU runs, then re-runs matching -->
-			<key>IOPropertyMatch</key><dict><key>nmxgpu-claimed</key><true/></dict>
 			<key>IOMatchCategory</key><string>IOAccelerator</string>
 			<key>IOProbeScore</key><integer>100</integer>
 			<key>MetalPluginName</key><string>../../../Library/GPUBundles/NVMTLDriver</string>

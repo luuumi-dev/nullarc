@@ -3,8 +3,29 @@
 #include <cstdint>
 
 int main() {
+    PhxGpuQueue boot{};
+    boot.ready=true;
+    phxQueueAdoptEpoch(boot, 33, 100);
+    assert(!phxQueueNeedsPoll(boot));
+    boot.head=UINT32_MAX; boot.tail=0; boot.fseq[63]=34;
+    assert(phxQueueNeedsPoll(boot));
+    boot.lateSampleSeq=34;
+    assert(phxQueueTakeLateSample(boot,33));
+    assert(!phxQueueTakeLateSample(boot,33));
+    boot.lastDone=34;
+    assert(!phxQueueNeedsPoll(boot));
+    boot.fseq[63]=35;
+    assert(phxQueueNeedsPoll(boot));
+    boot.ready=false;
+    assert(!phxQueueNeedsPoll(boot));
     PhxGpuQueue q{};
     uint32_t slot = 99;
+    phxQueueAdoptEpoch(q,44,100);
+    assert(q.lastDone==44 && q.lastProgress==100);
+    phxQueueStartTracking(q,false,44,200);
+    assert(q.lastDone==44 && q.lastProgress==100); // attaching another outstanding submit must preserve the epoch timer
+    phxQueueStartTracking(q,true,47,300);
+    assert(q.lastDone==47 && q.lastProgress==300); // first pending submit after idle starts a fresh timer
     assert(!phxQueueOldest(q, 0, slot));
     // Counter wrap preserves order, including the physical slot wrap.
     q.head = UINT32_MAX - 1;

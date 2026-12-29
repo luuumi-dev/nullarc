@@ -176,7 +176,7 @@ extern id gNVMTLMainDevice;
   MTLTriangleFillMode _fill; BOOL _hasFill;
   MTLDepthClipMode _clip; BOOL _hasClip;
   id _ds; float _bias, _slope, _clamp; BOOL _hasBias;
-  id _cps; NSMutableArray *_kbufs; MTLSize _grid, _tg; BOOL _isCompute;
+  id _cps; NSMutableArray *_kbufs; MTLSize _grid, _tg, _threads; BOOL _isCompute, _threadsMode, _unsupported;
 } @end
 @interface NVMTLIndirectCommandBuffer : NSObject <MTLIndirectCommandBuffer> {
   @public NSMutableArray<NVMTLIndirectCommand *> *_cmds; id<MTLDevice> _dev; NSString *_label;

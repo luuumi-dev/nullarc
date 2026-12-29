@@ -18,14 +18,23 @@ class NativeSubmitTest(unittest.TestCase):
 #include "phxbringup/PhxNativeABI.h"
 #include "phxbringup/PhxGpuQueue.h"
 #include "phxbringup/PhxPendingFences.h"
+#include "phxbringup/PhxSequence.h"
+#include "phxcommon/PhxHardwareOps.h"
 using IOReturn=int;
 constexpr int kIOReturnSuccess=0,kIOReturnNotReady=1,kIOReturnBusy=2,kIOReturnTimeout=3;
 constexpr int kIOReturnBadArgument=4,kIOReturnNotFound=5,kIOReturnUnsupported=6;
 constexpr int kIOReturnNoResources=7,kIOReturnNoMemory=8;
 constexpr unsigned kFirstUserVmid=8,kNumUserVmids=8,kMaxCtx=64;
-constexpr int kMaxMaps=1;
+constexpr int kMaxMaps=1, kSubmitHistN=16;
+enum { TR_SUBMIT=9 };
+template<class... T> void phxTrace(T...) {}
 constexpr unsigned kRegCtx0BaseLo=1,kRegCtx0Cntl=100,kRegCtx0StartLo=200,kRegCtx0EndLo=300;
 constexpr uint64_t kVaMask=(1ull<<48)-1;
+struct PhxSubmitRec { uint64_t seq=0,va=0,fence=0;uint32_t cid=0,vmid=0,binding=0,gfx=0; };
+PhxSubmitRec gSubmitHist[kSubmitHistN]{};uint32_t gSubmitHistIdx=0;
+long long gPfpSyncCount=0;
+long long OSAddAtomic64(long long delta,volatile long long *value){return __sync_add_and_fetch(value,delta);}
+uint64_t mach_absolute_time(){return 100;}
 struct Lock { bool held=false; };
 void IOLockLock(Lock *l) { assert(!l->held); l->held=true; }
 void IOLockUnlock(Lock *l) { assert(l->held); l->held=false; }
@@ -39,12 +48,13 @@ class IOMemoryDescriptor { public: unsigned refs=1; void retain(){refs++;} void 
 struct Memory { alignas(8) uint64_t words[8192]{}; uintptr_t getVirtualAddress(){return reinterpret_cast<uintptr_t>(words);} };
 struct PhxBringup {
     using GpuQueue=PhxGpuQueue;
+    PhxHardwareOps hardwareOps{};   // no callbacks: the submit path must fall back to its native pacing
     struct VmCtx { bool busy=true; unsigned hw=0; uint64_t phys=0x100000; } vm[kMaxCtx];
     struct HwVmid { unsigned ctx=0; uint64_t lastSeq=0,lastUse=0,binding=0; } hwv[8];
     GpuQueue gq[2]{};
     Lock mutex; Lock *gpuLock=&mutex;
     uint64_t hwTick=0,gSeq=0,fbMcBase=0x8000000000ull;
-    bool fault=false,flushOk=false;
+    bool fault=false,flushOk=false,tlbFlushed=false;
     Memory ring,doorbell; Memory *fbAper=&ring,*doorbellMap=&doorbell;
     unsigned packetWrites=0,registerWrites=0;
     PhxBringup(){gq[0].ready=true;gq[0].ringDw=1024;}
@@ -56,11 +66,16 @@ struct PhxBringup {
     uint64_t queueFence(const GpuQueue &)const{return 0;}
     VmCtx *vmCtx(unsigned h){return h && h<=kMaxCtx ? &vm[h-1] : nullptr;}
     void wreg(unsigned,unsigned){registerWrites++;}
-    bool vmFlushTlb(unsigned){if(!flushOk)fault=true;return flushOk;}
+    bool vmFlushTlb(unsigned){if(!flushOk)fault=true;else tlbFlushed=true;return flushOk;}
     void ringPut(GpuQueue &,unsigned,uint32_t){packetWrites++;}
     void hdpFlush(){}
     uint32_t vmBind(uint32_t);
-    IOReturn gpuSubmit(uint32_t,bool,const uint64_t *,const uint32_t *,uint32_t,uint64_t *);
+    IOReturn gpuSubmitNative(uint32_t,bool,const uint64_t *,const uint32_t *,uint32_t,uint64_t *,uint32_t);
+    // The ABI-2 facade routes through PhxHardwareOps; this harness exercises the native submission directly.
+    IOReturn gpuSubmit(uint32_t h,bool gfx,const uint64_t *va,const uint32_t *dw,uint32_t n,uint64_t *seq,uint32_t cid) {
+        return gpuSubmitNative(h,gfx,va,dw,n,seq,cid);
+    }
+    IOReturn nextMockSequence(uint64_t *);
 };
 struct IOExternalMethodArguments {
     uint32_t scalarInputCount=0,scalarOutputCount=1;
@@ -71,12 +86,13 @@ struct IOExternalMethodArguments {
 };
 struct IOAccelPhxNativeClient {
     struct Bo { IOMemoryDescriptor *md; uint64_t size=8; uint8_t *kva; } bo;
-    struct Map { bool used=false; uint64_t va=0,size=0,off=0; unsigned handle=0; } maps[1];
+    struct Map { bool used=false; uint64_t va=0,size=0,off=0; unsigned handle=0; uint64_t retireSeq=0; } maps[1];
     PhxBringup *owner;
     bool ctx[PHXN_MAX_CTX+1]{};
     uint64_t emitted=0,lastSeq=0;
-    unsigned vmid=1;
+    unsigned vmid=1,cid=1;
     PhxPendingFences pendingFences;
+    void snapshotIb(uint64_t,uint64_t,uint32_t){}
     IOAccelPhxNativeClient(){ctx[1]=true;}
     Bo *findBo(unsigned h){return h==1 ? &bo : nullptr;}
     bool ibCovered(uint64_t,uint64_t){return true;}
@@ -87,7 +103,8 @@ struct IOAccelPhxNativeClient {
 };
 '''
         for signature in ('static bool vaCanonical(', 'uint32_t PhxBringup::vmBind(',
-                          'IOReturn PhxBringup::gpuSubmit(', 'IOReturn IOAccelPhxNativeClient::doSubmit('):
+                          'IOReturn PhxBringup::gpuSubmitNative(', 'IOReturn PhxBringup::nextMockSequence(',
+                          'IOReturn IOAccelPhxNativeClient::doSubmit('):
             code += method(source, signature)
         code += r'''
 int main() {
@@ -106,6 +123,13 @@ int main() {
     assert(!allocations && md.refs==1 && !client.pendingFences.head);
     assert(!client.emitted && !client.lastSeq && args.scalarOutput[0]==999);
     assert(client.doSubmit(&args)==kIOReturnNotReady && !allocations);
+    uint64_t invalidSeq=0;
+    const uint64_t validVa=0x10000; const uint32_t validDw=1;
+    assert(owner.gpuSubmit(1,true,nullptr,&validDw,1,&invalidSeq,1)==kIOReturnBadArgument);
+    assert(owner.gpuSubmit(1,true,&validVa,nullptr,1,&invalidSeq,1)==kIOReturnBadArgument);
+    assert(owner.gpuSubmit(1,true,&validVa,&validDw,0,&invalidSeq,1)==kIOReturnBadArgument);
+    assert(owner.gpuSubmit(1,true,&validVa,&validDw,65,&invalidSeq,1)==kIOReturnBadArgument);
+    assert(!owner.gpuLock->held && !owner.gSeq);
     PhxBringup busy;
     for(auto &h:busy.hwv){h.ctx=1;h.lastSeq=100;}
     client.owner=&busy;
@@ -115,6 +139,9 @@ int main() {
     assert(client.doSubmit(&args)==kIOReturnNoMemory && !oom.registerWrites && !allocations);
     failAllocation=false;
     PhxBringup success;success.flushOk=true;client.owner=&success;
+    client.vmid=0;
+    assert(client.doSubmit(&args)==kIOReturnNotReady && !success.packetWrites && !allocations);
+    client.vmid=1;
     assert(client.doSubmit(&args)==0 && success.gSeq==1 && success.packetWrites);
     assert(client.emitted==1 && client.lastSeq==1 && args.scalarOutput[0]==1);
     assert(allocations==1 && md.refs==2 && client.pendingFences.head);

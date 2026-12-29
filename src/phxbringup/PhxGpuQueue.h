@@ -15,7 +15,21 @@ struct PhxGpuQueue {
     uint64_t lastDone, lastProgress;
     uint64_t killedSeq;
     bool killedAll;
+    uint64_t lateSampleSeq;
 };
+
+inline void phxQueueAdoptEpoch(PhxGpuQueue &q, uint64_t retired, uint64_t now) {
+    q.lateSampleSeq = 0;
+    q.lastDone = retired;
+    q.lastProgress = now;
+}
+
+inline void phxQueueStartTracking(PhxGpuQueue &q, bool wasIdle, uint64_t retired, uint64_t now) {
+    if (!wasIdle)
+        return;
+    q.lastDone = retired;
+    q.lastProgress = now;
+}
 
 inline bool phxQueueOldest(const PhxGpuQueue &q, uint64_t done, uint32_t &slot) {
     const uint32_t count = q.tail - q.head;
@@ -27,6 +41,18 @@ inline bool phxQueueOldest(const PhxGpuQueue &q, uint64_t done, uint32_t &slot) 
         }
     }
     return false;
+}
+
+// A ready ring can be empty for the entire claim/start interval. The
+// most recently observed fence is enough to skip idle polls without BAR IO.
+inline bool phxQueueNeedsPoll(const PhxGpuQueue &q) {
+    return q.ready && q.head != q.tail && q.fseq[(q.tail - 1u) & 63u] > q.lastDone;
+}
+
+inline bool phxQueueTakeLateSample(PhxGpuQueue &q, uint64_t done) {
+    const uint64_t seq = q.lateSampleSeq;
+    q.lateSampleSeq = 0;
+    return seq && done < seq;
 }
 
 enum class PhxHangAction { None, Vmid, All };

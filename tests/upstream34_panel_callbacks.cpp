@@ -39,6 +39,9 @@ struct MockPCI {
 };
 static constexpr unsigned counter = 0x34c0 + 0x1b4c;
 static IOMemoryMap *activeMap;
+static void takeOneShot(const char *) {}
+static bool nvramHas(const char *) { return false; }
+static bool PE_parse_boot_argn(const char *, char *, int) { return false; }
 static uint64_t clockNow;
 static uint32_t rateMilliHz, fixedFrameAdvance;
 static int counterPhase;
@@ -72,6 +75,10 @@ struct Fixture {
         rateMilliHz = 120000; fixedFrameAdvance = UINT32_MAX; counterPhase = 0;
         extraSleepNs = 0; sleeps = sleptMilliseconds = 0; changeMode = zeroElapsed = false;
     }
+    static constexpr uint32_t kOtg = 0x34c0;
+    // ACTUAL_SAMPLE_REFRESH_METHOD
+    // ACTUAL_DUMP_OTG_METHOD
+    // ACTUAL_TRY_HIGH_REFRESH_METHOD
     // ACTUAL_REFRESH_METHOD
     // ACTUAL_TIMING_METHOD
 };
@@ -108,10 +115,10 @@ int main() {
     check(t.verticalActive == 1600 && t.verticalBlanking == 94 && t.verticalSyncOffset == 3 && t.verticalSyncPulseWidth == 6);
     check(t.signalConfig == kIODigitalSignal && !t.horizontalSyncConfig && !t.verticalSyncConfig);
     for (auto value : info.reserved) check(value == 0);
-    auto before = info;
-    check(good.getTimingInfoForDisplayMode(0, &info) == kIOReturnUnsupportedMode);
-    check(std::memcmp(&info, &before, sizeof info) == 0);
-    check(good.getTimingInfoForDisplayMode(2, &info) == kIOReturnUnsupportedMode);
+    check(good.getTimingInfoForDisplayMode(0, &info) == kIOReturnSuccess);
+    check(info.flags == 0 && info.appleTimingID == kIOTimingIDInvalid);
+    check(good.getTimingInfoForDisplayMode(2, &info) == kIOReturnSuccess);
+    check(info.flags == 0 && info.appleTimingID == kIOTimingIDInvalid);
     check(good.getTimingInfoForDisplayMode(1, nullptr) == kIOReturnUnsupportedMode);
     good.fPanelTiming.hPositive = good.fPanelTiming.vPositive = true;
     check(good.getTimingInfoForDisplayMode(1, &info) == kIOReturnSuccess);

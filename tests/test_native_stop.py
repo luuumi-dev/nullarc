@@ -31,22 +31,34 @@ void IOLockFree(Lock *) { lockFrees++; }
 unsigned cancelCalls=0, callFrees=0;
 void thread_call_cancel_wait(void *) { cancelCalls++; }
 void thread_call_free(void *) { callFrees++; }
-int gSysctlUp=0;
-int sysctl__debug_phxbos_flush, sysctl__debug_phxbos_flush_bytes;
-int sysctl__debug_phx_hang_ms, sysctl__debug_phx_hang_kills;
-void sysctl_unregister_oid(int *) {}
+unsigned gSysctlUp=1, removed=0;
+int oid1,oid2;
+int *const kBringupOids[]={&oid1,&oid2};
+void sysctl_unregister_oid(int *) { ++removed; }
 template<class... T> void IOLog(const char *, T...) {}
 struct IOService { unsigned superStops=0; void stop(IOService *) { superStops++; } };
-struct Resource { unsigned releases=0; void release() { releases++; } };
+constexpr bool kOSBooleanTrue=true;
+struct Resource {
+    bool claimed=true;
+    bool getProperty(const char *) { return claimed; }
+    void removeProperty(const char *) { claimed=false; }
+    unsigned releases=0; void release() { releases++; } };
 using IOBufferMemoryDescriptor=Resource;
+struct PhxHardwareOps { unsigned backend=0; };
+struct PhxMmioWindow { unsigned mapped=0; };
 struct PhxBringup : IOService {
     IORWLock lifecycle; IORWLock *lifecycleLock=&lifecycle;
     bool stopped=false;
+    bool isSleeping=false;
     bool isStopped() const { return __atomic_load_n(&stopped,__ATOMIC_ACQUIRE); }
-    Lock gpuMutex, smuMutex; Lock *gpuLock=&gpuMutex, *smuLock=&smuMutex;
+    Lock gpuMutex, smuMutex, waitMutex; Lock *gpuLock=&gpuMutex, *smuLock=&smuMutex, *waitLock=&waitMutex;
     Resource resource;
+    bool ownsClaim=false, ownsSysctls=false;
     Resource *fbAper=&resource, *sysBuf=nullptr, *doorbellMap=&resource;
     Resource *mmio=&resource, *pci=&resource;
+    PhxHardwareOps hardwareOps;
+    PhxMmioWindow mmioWindow;
+    void releaseFirmwareImages() {}   // firmware registry is not part of the stop() contract under test
     struct Queue { bool ready=false; } gq[2];
     struct VmCtx { Resource *chunk[1]{}; } vm[1];
     struct HwVmid { unsigned ctx=0; } hwv[1];
@@ -68,29 +80,39 @@ struct PhxBringup : IOService {
         code += r'''
 int main() {
     PhxBringup active;
+    active.hardwareOps.backend=2; active.mmioWindow.mapped=1;
     active.gq[0].ready=true; active.vm[0].chunk[0]=&active.resource;
+    active.ownsClaim=true; active.ownsSysctls=true;
     assert(active.beginAccess());
     std::thread stopper([&] { active.stop(nullptr); });
     while (!active.lifecycle.writerWaiting) std::this_thread::yield();
     assert(!active.isStopped() && !active.resource.releases && !active.retains);
     active.endAccess();
     stopper.join();
+    assert(!active.resource.claimed);
     assert(active.isStopped() && !active.beginAccess());
     assert(active.retains==1 && !active.resource.releases && !lockFrees);
     assert(active.fbAper && active.mmio && active.gpuLock && active.vm[0].chunk[0]);
+    assert(active.hardwareOps.backend==2 && active.mmioWindow.mapped==1);
     assert(!active.hangCall && active.hangStop && active.superStops==1);
-    assert(cancelCalls==1 && callFrees==1);
+    assert(cancelCalls==2 && callFrees==1);
     active.stop(nullptr);
+    assert(!active.ownsSysctls && !gSysctlUp && removed==2);
     assert(active.retains==1 && active.superStops==1);
     PhxBringup debug;
+    debug.hardwareOps.backend=2; debug.mmioWindow.mapped=1;
     debug.sysBuf=&debug.resource;
     debug.stop(nullptr);
+    assert(debug.resource.claimed);
     assert(debug.retains==1 && !debug.resource.releases && debug.sysBuf);
+    assert(debug.hardwareOps.backend==2 && debug.mmioWindow.mapped==1);
     PhxBringup idle;
+    idle.hardwareOps.backend=2; idle.mmioWindow.mapped=1;
     idle.vm[0].chunk[0]=&idle.resource;
     idle.stop(nullptr);
-    assert(!idle.retains && idle.resource.releases==5 && lockFrees==2);
-    assert(!idle.fbAper && !idle.mmio && !idle.gpuLock);
+    assert(!idle.retains && idle.resource.releases==5 && lockFrees==3);
+    assert(!idle.fbAper && !idle.mmio && !idle.gpuLock && !idle.waitLock);
+    assert(!idle.hardwareOps.backend && !idle.mmioWindow.mapped);
     assert(!idle.beginAccess() && idle.superStops==1);
     PhxBringup allocationFailure;
     allocationFailure.lifecycleLock=nullptr;

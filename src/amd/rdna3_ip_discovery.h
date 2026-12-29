@@ -11,6 +11,7 @@ namespace rdna3 {
 // Hardware IP IDs from Linux soc15_hw_ip.h / amdgpu discovery:
 enum class HwId : uint16_t {
     Mp1     = 1,    // SMU / Power management
+    Vcn     = 12,   // Video Core Next (VCN, AMDGPU_HW_IP_VCN_DEC/ENC)
     Gc      = 11,   // Graphics & Compute (GFX11 / RDNA 3)
     Mmhub   = 34,   // Memory management hub
     Osssys  = 40,   // IH / OS system

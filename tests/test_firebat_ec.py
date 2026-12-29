@@ -62,15 +62,15 @@ int main() {
 
     def test_every_ec_entry_point_uses_gate_before_access(self):
         source = SOURCE.read_text()
-        start = source.index('gAccel = this; gEnableAccel')
+        start = source.index('virtual bool start(IOService *provider)')
         init = source[start:source.index('for (unsigned i = 0; i < NV_CARRIERS', start)]
-        self.assertIn('if (phxFirebatECEnabled(fPCI))', init)
+        self.assertLess(init.index('if (phxFirebatECEnabled(fPCI))'), init.index('ml_io_map('))
         for signature in ('void armFanWorker()', 'void NVAccel::fanWorker(', 'static int firebat_fan_mode_sysctl '):
             body = method(source, signature)
             access = 'ml_io_map(' if 'ml_io_map(' in body else 'thread_call_allocate('
             self.assertLess(body.index('!phxFirebatECEnabled('), body.index(access))
         self.assertEqual(source.count('ml_io_map(0xFE0B0400, 0x100)'), 3)
-        self.assertIn('if (NVAccel::gAccel && phxFirebatECEnabled(NVAccel::gAccel->fPCI))\n        sysctl_register_oid(&sysctl__debug_firebat_fan_mode);', source)
+        self.assertIn('if (activeOwner.ptr && phxFirebatECEnabled(activeOwner.ptr->fPCI)) {\n        sysctl_register_oid(&sysctl__debug_firebat_fan_mode);', source)
 
 
 if __name__ == '__main__':

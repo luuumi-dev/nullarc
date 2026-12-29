@@ -24,6 +24,7 @@ struct ModesetResult {
     OtgResult otg;
     bool timingOk = false;
     Result frontEnd = Result::BadPlan;
+    bool unblanked = false;
 };
 
 // dcn20_enable_stream_timing's wait: udelay(v_total * (h_total * 10000u / pix_clk_100hz)) microseconds
@@ -58,13 +59,20 @@ inline ModesetResult modeset(DpmsCtx &c, const phxtiming::Mode &m, const PhxDmlV
     // down, as the old stream
     dpmsOff(c);
     otgDown(io, r.otg);
+    // A full rollback needs the old mode, which the caller does not pass; if the old pipe did not stop, do not program
+    // a new stream over it.
+    if (!r.otg.busyCleared) return r;
     // up, as the new stream
+    const phxdmubcmd::Signal oldSignal = c.signal;
+    const unsigned oldPixKhz = c.pixKhz;
     c.signal = to;
     c.pixKhz = m.pixelKhz;
     // up: dcn20_enable_stream_timing
     enableOptcClock(io, true, r.otg);
     programPixClk(c);
     r.timingOk = programTiming(io, m, plan);
+    // Leave the pipe blanked rather than bring up a half-programmed stream and unblank it.
+    if (!r.timingOk) { c.signal = oldSignal; c.pixKhz = oldPixKhz; return r; }
     outputPathOn(io);
     applyBlank(io, m.hActive, m.vActive);
     enableCrtc(io);
@@ -80,7 +88,12 @@ inline ModesetResult modeset(DpmsCtx &c, const phxtiming::Mode &m, const PhxDmlV
     // the front end, then the unblank
     const Plan pl = buildPlan(io, plan, VTiming{m.vTotal, m.vFrontPorch, m.vActive});
     r.frontEnd = applyPlan(io, pl);
-    applyUnblank(io, m.hActive, m.vActive);
+    // A VACTIVE timeout still wrote the plan (Linux logs it and proceeds), so the frame may be unblanked; a failed
+    // lock or a bad plan wrote nothing and must leave the pipe blanked.
+    if (r.frontEnd == Result::Ok || r.frontEnd == Result::VactiveTimeout) {
+        applyUnblank(io, m.hActive, m.vActive);
+        r.unblanked = true;
+    }
     return r;
 }
 

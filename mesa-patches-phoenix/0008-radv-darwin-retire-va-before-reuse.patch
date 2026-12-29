@@ -1,0 +1,106 @@
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -911,11 +911,12 @@
+       r = acd_kext_bo_unmap(dev->core->kext, bo->handle, bo->cpu);
+       bo->cpu = NULL;
+    }
+-   int r2 = acd_kext_bo_free(dev->core->kext, bo->handle);
++   /* Unpublish before BO_FREE makes the numeric handle reusable by another thread. */
+    pthread_mutex_lock(&dev->core->bo_lock);
+    if (dev->core->bos[bo->handle] == bo)
+       dev->core->bos[bo->handle] = NULL;
+    pthread_mutex_unlock(&dev->core->bo_lock);
++   int r2 = acd_kext_bo_free(dev->core->kext, bo->handle);
+    free(bo);
+    return r2 ? r2 : r;
+ }
+--- a/src/amd/common/darwin/ac_darwin_iokit.c
++++ b/src/amd/common/darwin/ac_darwin_iokit.c
+@@ -18,6 +18,8 @@
+ 
+ #include <IOKit/IOKitLib.h>
+ #include <mach/mach.h>
++#include <os/log.h>
++#include <time.h>
+ 
+ struct iokit_ctx {
+    io_connect_t conn;
+@@ -40,6 +42,34 @@
+    size_t osz = stoutsz ? *stoutsz : 0;
+    kern_return_t kr = IOConnectCallMethod(c->conn, sel, sin, nsin, stin, stinsz, sout, nsout ? &cnt : NULL,
+                                           stout, stoutsz ? &osz : NULL);
++   /* A deferred UNMAP may still own a VA returned to Mesa. Only a
++    * synchronous MAP with no outputs can be replayed. A sleeping retry
++    * lets the old fence retire without changing queue or hang timeouts. */
++   if (kr == kIOReturnBusy && sel == ACD_SEL_GEM_VA && stin &&
++       stinsz == sizeof(struct n48n_gem_va) && !nsin && !nsout && !stout && !stoutsz &&
++       ((const struct n48n_gem_va *)stin)->operation == N48N_VA_OP_MAP) {
++      const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++      unsigned retries = 0;
++      while (kr == kIOReturnBusy && retries < 24) {
++         usleep(retries < 4 ? 50 : 250);
++         if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start >= 8000000ull)
++            break;
++         ++retries;
++         kr = IOConnectCallMethod(c->conn, sel, NULL, 0, stin, stinsz, NULL, NULL, NULL, NULL);
++      }
++      static unsigned recovered, failed;
++      unsigned count = __atomic_add_fetch(kr ? &failed : &recovered, 1, __ATOMIC_RELAXED);
++      if (count <= 4 || !(count % 256))
++         os_log(OS_LOG_DEFAULT, "phx-va: MAP busy result=%{public}x retries=%{public}u count=%{public}u",
++                (unsigned)kr, retries, count);
++   }
++   if (kr && (sel == ACD_SEL_GEM_VA || sel == ACD_SEL_BO_CREATE || (c->proxy && sel == 15))) {
++      static unsigned errors;
++      unsigned count = __atomic_add_fetch(&errors, 1, __ATOMIC_RELAXED);
++      if (count <= 12 || !(count % 256))
++         os_log(OS_LOG_DEFAULT, "phx-va: selector=%{public}u error=%{public}x count=%{public}u",
++                (unsigned)sel, (unsigned)kr, count);
++   }
+    if (nsout)
+       *nsout = cnt;
+    if (stoutsz)
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -24,6 +24,10 @@
+ 
+ #include "util/os_drm.h"
+ #include "util/os_time.h"
++#ifdef HAVE_AMDGPU_DARWIN
++#include <errno.h>
++#include <os/log.h>
++#endif
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+@@ -646,6 +650,30 @@
+    assert(!r);
+ 
+    r = radv_amdgpu_bo_va_op(ws, kms_handle, 0, size, va, flags, 0, AMDGPU_VA_OP_MAP);
++#ifdef HAVE_AMDGPU_DARWIN
++   /* Keep the busy range reserved until a different address has been tried.
++    * Only an unbound BO may move. Never relocate a requested replay address
++    * or retry an operation with a timeline signal. */
++   if (r == -EBUSY && !replay_address && !(flags & RADEON_FLAG_VM_UPDATE_WAIT)) {
++      uint64_t alt_va = 0;
++      amdgpu_va_handle alt_handle;
++      if (!ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, va_size + va_gap_size,
++                                 virt_alignment, 0, &alt_va, &alt_handle, va_flags)) {
++         r = radv_amdgpu_bo_va_op(ws, kms_handle, 0, size, alt_va, flags, 0, AMDGPU_VA_OP_MAP);
++         if (!r) {
++            ac_drm_va_range_free(va_handle);
++            bo->base.va = va = alt_va;
++            bo->va_handle = va_handle = alt_handle;
++         } else {
++            ac_drm_va_range_free(alt_handle);
++         }
++         static unsigned moved, rejected;
++         unsigned count = __atomic_add_fetch(r ? &rejected : &moved, 1, __ATOMIC_RELAXED);
++         if (count <= 4 || !(count % 256))
++            os_log(OS_LOG_DEFAULT, "phx-va: alternate MAP rc=%{public}d count=%{public}u", r, count);
++      }
++   }
++#endif
+    if (r) {
+       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       goto error_va_map;

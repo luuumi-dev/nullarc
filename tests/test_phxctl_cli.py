@@ -243,6 +243,62 @@ class TransportCLI(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn(112, [call[0] for call in calls])
 
+    def test_profile_and_mode_choices_are_atomic_offline_state(self):
+        profile = self.base / 'profile-choice'
+        mode = self.base / 'mode-choice'
+        effective = self.base / 'mode-effective'
+        env = {'PHX_PROFILE_PATH': str(profile), 'PHX_MODE_PATH': str(mode),
+               'PHX_MODE_EFFECTIVE_PATH': str(effective), 'NO_SERVICE': '1'}
+        result, calls = self.run_cli('phxctl', ['profile', 'list'], **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('recovery-framebuffer', result.stdout)
+        self.assertEqual(calls, [])
+
+        for name in ('display-only', 'full-accel'):
+            result, calls = self.run_cli('phxctl', ['profile', 'set', name], **env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('reboot required', result.stdout)
+            self.assertEqual(calls, [])
+        self.assertEqual(profile.read_text(), 'full-accel\n')
+        self.assertEqual(Path(str(profile) + '.previous').read_text(), 'display-only\n')
+        result, _ = self.run_cli('phxctl', ['profile', 'rollback'], **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(profile.read_text(), 'display-only\n')
+        result, _ = self.run_cli('phxctl', ['profile', 'status'], **env)
+        self.assertIn('profile=display-only', result.stdout)
+
+        result, calls = self.run_cli('phxctl', ['mode', 'set', 'direct-scanout'], **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('reboot required', result.stdout)
+        self.assertEqual(mode.read_text(), 'direct-scanout\n')
+        effective.write_text('cpu-fallback\n')
+        result, _ = self.run_cli('phxctl', ['mode', 'status'], **env)
+        self.assertIn('mode=direct-scanout effective=cpu-fallback', result.stdout)
+        self.assertEqual(calls, [])
+        result, _ = self.run_cli('phxctl', ['mode', 'list'], **env)
+        self.assertIn('falls back to cpu-fallback', result.stdout)
+        bad, calls = self.run_cli('phxctl', ['profile', 'set', '../unsafe'], **env)
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(calls, [])
+
+        broken = self.base / 'broken-profile'
+        broken.write_text('../unsafe\n')
+        invalid, calls = self.run_cli('phxctl', ['profile', 'set', 'off'],
+                                      PHX_PROFILE_PATH=str(broken), **{k:v for k,v in env.items() if k != 'PHX_PROFILE_PATH'})
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn('refusing to overwrite', invalid.stderr)
+        self.assertEqual(broken.read_text(), '../unsafe\n')
+        self.assertEqual(calls, [])
+
+        nul_path = self.base / 'nul-profile'
+        nul_path.write_bytes(b'full-accel\0ignored\n')
+        invalid, calls = self.run_cli('phxctl', ['profile', 'set', 'off'],
+                                      PHX_PROFILE_PATH=str(nul_path), **{k:v for k,v in env.items() if k != 'PHX_PROFILE_PATH'})
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn('refusing to overwrite', invalid.stderr)
+        self.assertEqual(nul_path.read_bytes(), b'full-accel\0ignored\n')
+        self.assertEqual(calls, [])
+
     def test_connection_failures(self):
         for name, args in (('phxctl', ['gc']), ('mesboot', ['claim'])):
             for env in ({'NO_SERVICE': '1'}, {'OPEN_FAIL': '1'}, {'FAIL_SEL': '0'}):
