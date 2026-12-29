@@ -6,6 +6,8 @@
 
 A Radeon 780M fork of [nullarc](https://github.com/luuumi-dev/nullarc/tree/e1bbe9d0). Upstream already ran Metal over Mesa RADV and composited the desktop at 120 Hz. We brought that stack to the **Lenovo IdeaPad Pro 5 83D3** with a Ryzen 7 8845H, 2880×1800 OLED and macOS Tahoe 26.7.1. Most of our work concerns how frames reach the panel and how the driver manages GPU memory.
 
+[Lenovo 83D3 hardware captures](hardware/dumps/lenovo_83d3/) include ACPI, panel EDID, GPU topology and firmware hashes.
+
 ## Changes since e1bbe9d0
 
 We added **27 files** under `src/` and changed **22 of the original 140**, comparing Git file contents and excluding the compiled plugin.
