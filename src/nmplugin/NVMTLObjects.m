@@ -3064,6 +3064,13 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
             "(fmt %u depth %d) — NOT bound, the earlier pipeline keeps drawing", p->_p.cfmt, p->_p.has_depth, _passFmt, _passDepth);
     } else {
         nvmtl_vk_cmd_bind_pipeline(&_cb->_c, &p->_p);
+        /* G12 multi-pipeline state isolation: re-apply encoder dynamic state on pipeline switch
+         * so a second pipeline inside the same render pass never observes stale cull, viewport,
+         * scissor, or depth/stencil state. */
+        nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+        if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+        if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+        [self nvmtlApplyDepthStencil];
         static int told; if (!told++) nvlog("G12 a second pipeline was bound inside one encoder (first time in this process)");
     }
     if (_cb->_c.pt_open && _cb->_c.pt_pool) {
@@ -5182,6 +5189,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     static int each = -1; if (each < 0) { const char *e = getenv("NVMTL_DEBUG_WAIT_EACH"); each = e && e[0] == '1'; }
     if (each) { static _Atomic unsigned long n; const unsigned long k = ++n; nvtrace("CB commit #%lu %s", k, _label.UTF8String ?: "");
         [self waitUntilCompleted]; nvtrace("CB done #%lu status %ld", k, (long)self.status); }
+    if (!each) (void)nvmtl_surface_commit_wait(self);
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
