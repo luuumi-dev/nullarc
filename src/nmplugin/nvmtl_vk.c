@@ -144,6 +144,19 @@ static char g_name[256];
 static VkPhysicalDeviceLimits g_lim;
 static uint32_t g_sm_count;
 static _Atomic int g_state;
+static VkPipelineCache g_vk_pipe_cache;
+static PFN_vkCreatePipelineCache pvkCreatePipelineCache;
+static PFN_vkDestroyPipelineCache pvkDestroyPipelineCache;
+static PFN_vkGetPipelineCacheData pvkGetPipelineCacheData;
+static pthread_mutex_t g_pipe_cache_lk = PTHREAD_MUTEX_INITIALIZER;
+static char g_pipe_cache_path[PATH_MAX];
+static int g_pipe_cache_path_ok;
+static _Atomic unsigned g_pipe_cache_new;
+static _Atomic long long g_pipe_cache_last_flush_ns;
+static _Atomic int g_pipe_cache_dirty;
+static _Atomic int g_pipe_cache_exit_armed;
+#define NVMTL_PIPE_CACHE_MAX_BYTES (16u << 20)
+static void nvmtl_pipe_cache_note_pipeline(void);
 static _Atomic long g_slow_submit_ms;
 static _Atomic uint64_t g_submit_wait_ns, g_submit_waits;
 void nvmtl_vk_submit_wait_stats(uint64_t *total_ns, uint64_t *waits)
@@ -429,8 +442,8 @@ static VkResult nvmtl_opaque_CreateGraphicsPipelines(VkDevice dev, VkPipelineCac
     VkPipeline handle = VK_NULL_HANDLE;
     VkGraphicsPipelineCreateInfo pinfo;
     if (g_pstat) { pinfo = *info; pinfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR; info = &pinfo; }
-    VkResult result = pvkCreateGraphicsPipelines(dev, cache, count, info, allocator, &handle);
-    if (result == VK_SUCCESS) *out = handle;
+    VkResult result = pvkCreateGraphicsPipelines(dev, cache ? cache : g_vk_pipe_cache, count, info, allocator, &handle);
+    if (result == VK_SUCCESS) { *out = handle; nvmtl_pipe_cache_note_pipeline(); }
     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
     return result;
 }
@@ -467,8 +480,8 @@ static VkResult nvmtl_opaque_CreateComputePipelines(VkDevice dev, VkPipelineCach
 {
     if (count != 1) return VK_ERROR_INITIALIZATION_FAILED;
     VkPipeline handle = VK_NULL_HANDLE;
-    VkResult result = pvkCreateComputePipelines(dev, cache, count, info, allocator, &handle);
-    if (result == VK_SUCCESS) *out = handle;
+    VkResult result = pvkCreateComputePipelines(dev, cache ? cache : g_vk_pipe_cache, count, info, allocator, &handle);
+    if (result == VK_SUCCESS) { *out = handle; nvmtl_pipe_cache_note_pipeline(); }
     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
     return result;
 }
@@ -696,6 +709,85 @@ static void nvmtl_vkmsg_arm(void)
         if (s) s(g_inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &cd);
         else nvlog("vk: NVK messages probe: vkSubmitDebugUtilsMessageEXT is missing");
     }
+}
+
+static BOOL nvmtl_vk_write_file_safe(NSData *d, NSString *path) {
+    if (!d || !path) return NO;
+    NSString *tmp = [path stringByAppendingFormat:@".tmp-%d-%u", getpid(), arc4random()];
+    if ([d writeToFile:tmp options:0 error:nil]) {
+        if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0) return YES;
+        unlink(tmp.fileSystemRepresentation);
+    }
+    return [d writeToFile:path options:0 error:nil];
+}
+static long long nvmtl_vk_now_ns(void) { return (long long)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+static void nvmtl_pipe_cache_flush_locked(const char *why) {
+    if (!g_vk_pipe_cache || !pvkGetPipelineCacheData || !g_pipe_cache_path_ok) return;
+    if (!atomic_load_explicit(&g_pipe_cache_dirty, memory_order_relaxed)) return;
+    size_t sz = 0;
+    if (pvkGetPipelineCacheData(g_dev, g_vk_pipe_cache, &sz, NULL) != VK_SUCCESS || sz == 0 || sz > NVMTL_PIPE_CACHE_MAX_BYTES) return;
+    NSMutableData *blob = [NSMutableData dataWithLength:sz];
+    if (!blob) return;
+    size_t got = sz;
+    if (pvkGetPipelineCacheData(g_dev, g_vk_pipe_cache, &got, blob.mutableBytes) != VK_SUCCESS || got == 0 || got > NVMTL_PIPE_CACHE_MAX_BYTES) return;
+    blob.length = got;
+    if (nvmtl_vk_write_file_safe(blob, @(g_pipe_cache_path))) {
+        atomic_store(&g_pipe_cache_dirty, 0);
+        atomic_store(&g_pipe_cache_new, 0);
+        atomic_store(&g_pipe_cache_last_flush_ns, nvmtl_vk_now_ns());
+        nvlog("vk pipeline cache: flushed %lu B (%s)", (unsigned long)got, why);
+    }
+}
+static void nvmtl_pipe_cache_flush_exit(void) {
+    if (!g_vk_pipe_cache || !atomic_load_explicit(&g_pipe_cache_dirty, memory_order_relaxed)) return;
+    if (pthread_mutex_trylock(&g_pipe_cache_lk) != 0) return;
+    nvmtl_pipe_cache_flush_locked("exit");
+    pthread_mutex_unlock(&g_pipe_cache_lk);
+}
+static void nvmtl_pipe_cache_note_pipeline(void) {
+    if (!g_vk_pipe_cache) return;
+    atomic_store(&g_pipe_cache_dirty, 1);
+    const unsigned n = atomic_fetch_add(&g_pipe_cache_new, 1) + 1;
+    if (n < 16) return;
+    const long long now = nvmtl_vk_now_ns();
+    const long long last = atomic_load_explicit(&g_pipe_cache_last_flush_ns, memory_order_relaxed);
+    if (last && now - last < 5LL * 1000 * 1000 * 1000) return;
+    if (pthread_mutex_trylock(&g_pipe_cache_lk) != 0) return;
+    if (atomic_load_explicit(&g_pipe_cache_new, memory_order_relaxed) >= 16)
+        nvmtl_pipe_cache_flush_locked("debounced");
+    pthread_mutex_unlock(&g_pipe_cache_lk);
+}
+static void nvmtl_pipe_cache_open(const VkPhysicalDeviceProperties *pp) {
+    if (!pp) return;
+    const char *off = getenv("NVMTL_DISABLE_VK_PIPELINE_CACHE");
+    if (off && off[0] == '1') return;
+    pvkCreatePipelineCache = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
+    pvkDestroyPipelineCache = (PFN_vkDestroyPipelineCache)pvkGetDeviceProcAddr(g_dev, "vkDestroyPipelineCache");
+    pvkGetPipelineCacheData = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineCacheData");
+    if (!pvkCreatePipelineCache || !pvkGetPipelineCacheData) return;
+    char uuidHex[33];
+    for (int i = 0; i < 16; i++) snprintf(uuidHex + 2 * i, 3, "%02x", pp->pipelineCacheUUID[i]);
+    NSString *fname = [NSString stringWithFormat:@"vkpipe-%04x-%04x-%08x-%s.bin",
+                       pp->vendorID, pp->deviceID, pp->driverVersion, uuidHex];
+    NSString *localDir = nvmtl_spvcache_dir();
+    NSString *localPath = localDir ? [localDir stringByAppendingPathComponent:fname] : nil;
+    if (localPath && [localPath getFileSystemRepresentation:g_pipe_cache_path maxLength:sizeof g_pipe_cache_path])
+        g_pipe_cache_path_ok = 1;
+    NSData *blob = localPath ? [NSData dataWithContentsOfFile:localPath] : nil;
+    if (blob.length > NVMTL_PIPE_CACHE_MAX_BYTES) blob = nil;
+    VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0,
+                                     blob.length, blob.length ? blob.bytes : NULL };
+    g_vk_pipe_cache = VK_NULL_HANDLE;
+    VkResult r = pvkCreatePipelineCache(g_dev, &ci, NULL, &g_vk_pipe_cache);
+    if (r != VK_SUCCESS && blob.length) {
+        ci.initialDataSize = 0; ci.pInitialData = NULL; g_vk_pipe_cache = VK_NULL_HANDLE;
+        r = pvkCreatePipelineCache(g_dev, &ci, NULL, &g_vk_pipe_cache);
+    }
+    if (r != VK_SUCCESS || !g_vk_pipe_cache) { g_vk_pipe_cache = VK_NULL_HANDLE; return; }
+    if (!atomic_exchange(&g_pipe_cache_exit_armed, 1)) (void)atexit(nvmtl_pipe_cache_flush_exit);
+    atomic_store(&g_pipe_cache_last_flush_ns, nvmtl_vk_now_ns());
+    nvlog("vk pipeline cache: %s (%lu B)%s", blob.length ? "loaded" : "created fresh",
+          (unsigned long)blob.length, g_pipe_cache_path_ok ? "" : " (in-memory only)");
 }
 
 static int nvmtl_vk_initialize(void)
@@ -1116,6 +1208,7 @@ static int nvmtl_vk_initialize(void)
             g_dsr_depth_modes, g_dsr_stencil_modes, g_dsr_indep, g_dsr_indep_none); }
     nvlog("vk: apps-dyn dynamic vertex strides (vkCmdBindVertexBuffers2): %s", pvkCmdBindVertexBuffers2 ? "yes" : "NO — MTLBufferLayoutStrideDynamic pipelines are refused");
     pvkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
+    nvmtl_pipe_cache_open(&pp);
 
     g_state = 1;
     nvlog("vk: UP in this Metal process — \"%s\" api %u.%u.%u, queue family %u", g_name,
@@ -3460,9 +3553,38 @@ static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t fla
         if (info) memcpy(info, [hit[1] bytes], 4 * sizeof *info);
         return hit[0] == (id)[NSNull null] ? nil : hit[0];
     }
+    // Persistent disk cache for address-lowered SPIR-V.
+    NSString *diskPath = nil;
+    const BOOL diskOn = !getenv("NVMTL_DISABLE_LOWER_CACHE") && !getenv("NVMTL_SPVCACHE_OFF");
+    if (diskOn && nvmtl_xlate_ready()) {
+        uint32_t hdr[2] = { flags, (uint32_t)(nvmtl_table_ubo() | (nvmtl_align_guard_on() << 1)) };
+        NSMutableData *dk = [NSMutableData dataWithBytes:hdr length:sizeof hdr];
+        [dk appendBytes:data length:len];
+        diskPath = nvmtl_spvcache_path(dk, @"ag1");
+        NSData *raw = diskPath ? [NSData dataWithContentsOfFile:diskPath] : nil;
+        if (raw.length >= 16 + 20 && ((raw.length - 16) % 4) == 0) {
+            uint32_t magic = 0; memcpy(&magic, (const uint8_t *)raw.bytes + 16, 4);
+            if (magic == 0x07230203u) {
+                uint32_t got[4]; memcpy(got, raw.bytes, 16);
+                NSData *spv = [raw subdataWithRange:NSMakeRange(16, raw.length - 16)];
+                if (info) memcpy(info, got, sizeof got);
+                pthread_mutex_lock(&lk);
+                if (!cache || cache.count >= 4096) cache = [NSMutableDictionary new];
+                cache[key] = @[spv, [NSData dataWithBytes:got length:sizeof got]];
+                pthread_mutex_unlock(&lk);
+                return spv;
+            }
+        }
+    }
     uint32_t got[4] = {0};
     NSData *d = nvmtl_address_shader_g_uncached(data, len, flags, got);
     if (info) memcpy(info, got, sizeof got);
+    if (d && diskPath && nvmtl_is_spirv(d)) {
+        NSMutableData *rec = [NSMutableData dataWithCapacity:16 + d.length];
+        [rec appendBytes:got length:16];
+        [rec appendData:d];
+        (void)nvmtl_vk_write_file_safe(rec, diskPath);
+    }
     pthread_mutex_lock(&lk);
     if (!cache || cache.count >= 4096) cache = [NSMutableDictionary new];
     cache[key] = @[d ?: (id)[NSNull null], [NSData dataWithBytes:got length:sizeof got]];
@@ -4462,7 +4584,7 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
         VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
             (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
-        VkResult r = pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &found);
+        VkResult r = pvkCreateComputePipelines(g_dev, g_vk_pipe_cache, 1, &cpi, NULL, &found);
         if (r != VK_SUCCESS) {
             if (found) pvkDestroyPipeline(g_dev, found, NULL);
             nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
@@ -6997,7 +7119,7 @@ static int nvmtl_visibility_sum_init(void)
         VkComputePipelineCreateInfo pi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
                                           stage, layout, VK_NULL_HANDLE, -1 };
         VkPipeline pipeline = VK_NULL_HANDLE;
-        if (pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &pipeline) == VK_SUCCESS) {
+        if (pvkCreateComputePipelines(g_dev, g_vk_pipe_cache, 1, &pi, NULL, &pipeline) == VK_SUCCESS) {
             g_visibility_sum_layout = layout; g_visibility_sum_pipeline = pipeline; rc = 0;
         } else {
             if (pipeline) pvkDestroyPipeline(g_dev, pipeline, NULL);
