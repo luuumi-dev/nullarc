@@ -303,6 +303,61 @@ static int nvmtl_skip_empty_on(void) {
     return on;
 }
 
+// Cross-process IOSurface publication barrier (NVMTL_SURFACE_COMMIT_WAIT=1):
+// Non-WindowServer apps (Finder, System Settings, CoreAnimation, SwiftUI, IconServices) may hand an IOSurface
+// to WindowServer immediately after -[MTLCommandBuffer commit]. With async commits + item 7 private images,
+// WindowServer would otherwise composite stale or blank pixels before GPU completion and nvmtlSurfaceOut finish.
+// WindowServer is excluded unconditionally (it orders its own surfaces via NVAccel kernel marks).
+static char nvmtl_execution_queue_key;
+static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb);
+static BOOL nvmtl_surface_commit_wait_on(void) {
+    static BOOL on; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_SURFACE_COMMIT_WAIT"), *me = getprogname();
+        const int killSwitch = getenv("NVMTL_NO_SURFACE_COMMIT_WAIT") != NULL;
+        const int isWindowServer = me && !strcmp(me, "WindowServer");
+        on = !killSwitch && !isWindowServer && e && !strcmp(e, "1");
+    });
+    return on;
+}
+static unsigned nvmtl_surface_commit_wait_ms(void) {
+    static unsigned ms = 250; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_SURFACE_COMMIT_WAIT_MS");
+        if (e) {
+            char *end = NULL; unsigned long n = strtoul(e, &end, 10);
+            if (*e >= '0' && *e <= '9' && end && !*end && n >= 1 && n <= 2000) ms = (unsigned)n;
+            else nvlog("surface commit wait: invalid budget; using 250 ms (allowed 1..2000)");
+        }
+    });
+    return ms;
+}
+static void nvmtl_surface_commit_prepare(NVMTLCommandBuffer *cb) {
+    // Called after sealing, before dispatch, under the submission lock.
+    if (!nvmtl_surface_commit_wait_on() || !nvmtl_cb_writes_surfaces(cb)) return;
+    cb->_surfaceCommitGroup = dispatch_group_create();
+    cb->_surfaceCommitLeft = NO;
+    dispatch_group_enter(cb->_surfaceCommitGroup);
+}
+static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
+    dispatch_group_t grp = cb->_surfaceCommitGroup;
+    if (!grp || dispatch_get_specific(&nvmtl_execution_queue_key)) return NO;
+    const unsigned ms = nvmtl_surface_commit_wait_ms();
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const long pending = dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC));
+    const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+    if (pending) {
+        static _Atomic unsigned long timeouts;
+        const unsigned long n = atomic_fetch_add(&timeouts, 1) + 1;
+        if (n <= 4 || !(n & (n - 1)))
+            nvlog("surface commit wait: deadline expired after %llu us (budget %u ms, #%lu); publication unconfirmed, retaining pending work",
+                (unsigned long long)(elapsed / 1000), ms, n);
+    }
+    nvtrace("surface commit wait: %s after %llu us (budget %u ms)", pending ? "deadline expired" : "ready",
+        (unsigned long long)(elapsed / 1000), ms);
+    return !pending;
+}
+
 @implementation NVMTLCommandBuffer (EventSubmission)
 - (void)nvmtlReserveQueue {
     if (_reservation) return;
@@ -323,7 +378,13 @@ static int nvmtl_skip_empty_on(void) {
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
-    static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
+    // For WindowServer when NVAccel kernel completion marks are active, deferring here would turn waitUntilScheduled
+    // into a full GPU-completion wait on the compositor main thread; keep deferral for non-WindowServer apps (and WS fallback).
+    static int envAfter = -1, forceAfter = -1, isWS = -1;
+    if (envAfter < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); envAfter = e && e[0] == '1'; }
+    if (forceAfter < 0) { const char *f = getenv("NVMTL_WS_FORCE_SCHEDULE_AFTER_WRITES"); forceAfter = f && f[0] == '1'; }
+    if (isWS < 0) { const char *pn = getprogname(); isWS = pn && !strcmp(pn, "WindowServer"); }
+    const int after = envAfter && (!isWS || forceAfter || getenv("NVMTL_WS_WAIT_COMPLETION") != NULL || !nvmtl_ws_kernel_waits());
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
@@ -481,7 +542,10 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     NSArray *handlers = [_handlers copy]; [_handlers removeAllObjects];
     [self nvmtlDispatchHandlers:handlers scheduled:NO];
     _completionReady = YES;
+    BOOL leaveCommit = NO;
+    if (_surfaceCommitGroup && !_surfaceCommitLeft) { _surfaceCommitLeft = YES; leaveCommit = YES; }
     [_completionCondition broadcast]; [_completionCondition unlock];
+    if (leaveCommit) dispatch_group_leave(_surfaceCommitGroup);
 }
 static unsigned nvmtl_gsub_cap(void) {
     static int cap = -1;
@@ -713,6 +777,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
+        nvmtl_surface_commit_prepare(self);
     }
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
@@ -762,7 +827,10 @@ static BOOL nvmtl_commit_ahead_on(void) {
 static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
     const BOOL async = nvmtl_async_commit_on();
-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL); });
+    if (async) dispatch_once(&once, ^{
+        worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(worker, &nvmtl_execution_queue_key, &nvmtl_execution_queue_key, NULL);
+    });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_pending_buffers.count) return;
