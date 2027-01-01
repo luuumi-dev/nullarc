@@ -1370,15 +1370,29 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     if (!u) return nvmtl_fail(err, [NSString stringWithFormat:@"newDefaultLibraryWithBundle: %@ has no default.metallib", b.bundlePath]);
     return [self newLibraryWithURL:u error:err];
 }
-// Apple's neural-network kernels (Espresso's convolutions, MPSNeuralNetwork) hang this GPU within seconds of starting:
-// XProtect's remediators and Photos' analysis ran them in the background and took WindowServer down with them
-// (2026-10-21, 2026-10-22). Their libraries are refused here, so those frameworks run the networks on the CPU.
-// NVMTL_ALLOW_NN=1 lets them through, for debugging the hang.
+// Apple's neural-network kernels split into two distinct failure modes:
+// - Espresso.framework (Live Text / CoreML, e.g. TARR_slice_k_fast/slow) hangs RDNA3 even with Wave32
+//   (vk: fence wait -> -13 / VK_ERROR_DEVICE_LOST after ~9 s, taking WindowServer down), and cleanly
+//   falls back to CPU when refused. Keep it refused unless explicitly opted in via NVMTL_ALLOW_ESPRESSO=1.
+// - MPSNeuralNetwork.framework does NOT fall back to CPU when refused; MPSDevice::GetLibrary calls
+//   MTLReportFailure and aborts image viewers (Preview, QuickLook, QQ, etc.) with SIGABRT.
+//   NVMTL_ALLOW_NN=1 lets MPSNeuralNetwork through without re-enabling Espresso.
 static BOOL nvmtl_nn_library(NSString *path) {
+    if (!path) return NO;
+    if ([path containsString:@"/Espresso.framework/"]) {
+        static int allowEsp = -1;
+        if (allowEsp < 0) { const char *e = getenv("NVMTL_ALLOW_ESPRESSO"); allowEsp = e && e[0] == '1'; }
+        if (!allowEsp) {
+            static int saidEsp;
+            if (!saidEsp++) nvlog("library: %s refused - Espresso kernels hang this GPU, falling back to CPU (set NVMTL_ALLOW_ESPRESSO=1 to override)", path.UTF8String);
+            return YES;
+        }
+        return NO;
+    }
     static int allow = -1;
     if (allow < 0) { const char *e = getenv("NVMTL_ALLOW_NN"); allow = e && e[0] == '1'; }
-    if (allow || !path) return NO;
-    if (![path containsString:@"/Espresso.framework/"] && ![path containsString:@"/MPSNeuralNetwork.framework/"]) return NO;
+    if (allow) return NO;
+    if (![path containsString:@"/MPSNeuralNetwork.framework/"]) return NO;
     static int said; if (!said++) nvlog("library: %s refused - neural-network kernels hang this GPU, the framework runs them on the CPU", path.UTF8String);
     return YES;
 }
